@@ -1,3 +1,24 @@
+DSV 2.9 - Dec 2026
+    Massive encoding speed increase (~1.5x)
+     - faster wavelet transform implementations
+     - optimized motion estimation and mode decision
+       * vector caching
+       * smarter searching
+       * deferring/guarding expensive computations
+       * faster subpixel patch generation
+     - more 'templated' DSP functions
+     - redesigned critical functions to be more amenable to compiler auto-vectorization
+    Added two optional coding modes
+     - advanced motion vector coding
+     - adaptive OBMC (overlapped block motion compensation)
+    Added encoder support for frame-by-frame block size switching depending on content
+    Improved CRF encoding
+    Added better and more accurate rate-distortion optimization
+    Fixed some bugs and edge cases in the in-loop filtering
+    Fixed edge cases related to more uncommon subsampling modes and (subsampled) odd dimensions
+    Fixed rounding in / quality of wavelet transforms
+    Refactored, removed, or otherwise cleaned up some unused or unnecessary things
+
 DSV 2.8 - Aug 2026
     Unfroze and refroze the bitstream to make very much needed changes :)
     Massive overhaul of the in-loop filtering

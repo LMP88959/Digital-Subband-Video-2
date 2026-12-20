@@ -23,7 +23,7 @@ extern "C" {
 
 #include "dsv.h"
 
-#define DSV_DECODER_VERSION 3
+#define DSV_DECODER_VERSION 5
 
 typedef struct {
     DSV_PARAMS params;

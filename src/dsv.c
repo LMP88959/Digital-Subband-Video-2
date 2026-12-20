@@ -41,9 +41,8 @@ dsv_get_log_level(void)
 #if DSV_MEMORY_STATS
 static unsigned allocated = 0;
 static unsigned freed = 0;
-static unsigned allocated_bytes = 0;
-static unsigned freed_bytes = 0;
-static unsigned peak_alloc = 0;
+static int active_bytes = 0;
+static int peak_alloc = 0;
 
 #define DSV_ALIGNMENT 64
 
@@ -81,9 +80,9 @@ dsv_alloc(int32_t size)
     }
     *((int32_t *) p) = size;
     allocated++;
-    allocated_bytes += size;
-    if (peak_alloc < (allocated_bytes - freed_bytes)) {
-        peak_alloc = (allocated_bytes - freed_bytes);
+    active_bytes += size;
+    if (peak_alloc < active_bytes) {
+        peak_alloc = active_bytes;
     }
     return (uint8_t *) p + DSV_ALIGNMENT;
 }
@@ -101,10 +100,10 @@ dsv_free(void *ptr)
     freed++;
     p = ((uint8_t *) ptr) - DSV_ALIGNMENT;
     memcpy(&nbytes, p, sizeof(int32_t));
-    freed_bytes += nbytes;
+    active_bytes -= nbytes;
 
-    if (peak_alloc < (allocated_bytes - freed_bytes)) {
-        peak_alloc = (allocated_bytes - freed_bytes);
+    if (peak_alloc < active_bytes) {
+        peak_alloc = active_bytes;
     }
     dsv_aligned_free(p);
 }
@@ -114,10 +113,8 @@ dsv_memory_report(void)
 {
     DSV_DEBUG(("n alloc: %u", allocated));
     DSV_DEBUG(("n freed: %u", freed));
-    DSV_DEBUG(("alloc bytes: %u", allocated_bytes));
-    DSV_DEBUG(("freed bytes: %u", freed_bytes));
-    DSV_DEBUG(("bytes not freed: %d", allocated_bytes - freed_bytes));
-    DSV_DEBUG(("peak alloc: %u", peak_alloc));
+    DSV_DEBUG(("bytes not freed: %d", active_bytes));
+    DSV_DEBUG(("peak alloc: %d", peak_alloc));
 }
 #else
 extern void *
@@ -354,6 +351,44 @@ dsv_mk_buf(DSV_BUF *buf, int size)
     buf->len = size;
 }
 
+extern void
+dsv_get_refmv_coords(DSV_PARAMS *refp, DSV_PARAMS *curp, int x, int y, int *refx, int *refy)
+{
+    /* this is safe since there are only two valid block sizes in DSV2 */
+    if (refp->blk_w != curp->blk_w) {
+        if (refp->blk_w < curp->blk_w) {
+            x *= 2;
+        } else {
+            x /= 2;
+        }
+    }
+    if (refp->blk_h != curp->blk_h) {
+        if (refp->blk_h < curp->blk_h) {
+            y *= 2;
+        } else {
+            y /= 2;
+        }
+    }
+    *refx = x;
+    *refy = y;
+}
+
+extern DSV_MV *
+dsv_get_refmv(DSV_MV *ref_mvf, DSV_PARAMS *refp, DSV_PARAMS *curp, int x, int y)
+{
+    int refx, refy;
+    if (ref_mvf == NULL) {
+        return NULL;
+    }
+    dsv_get_refmv_coords(refp, curp, x, y, &refx, &refy);
+
+    if ((unsigned) x >= (unsigned) refp->nblocks_h ||
+        (unsigned) y >= (unsigned) refp->nblocks_v) {
+        return NULL;
+    }
+    return &ref_mvf[refx + refy * refp->nblocks_h];
+}
+
 static int
 pred(int left, int top, int topleft)
 {
@@ -388,18 +423,20 @@ seg_bits(int v)
 
 /* approximate R/D cost of a motion vector */
 extern int
-dsv_mv_cost(DSV_MV *vecs, DSV_PARAMS *p, int i, int j, int mx, int my, int q, int sqr)
+dsv_mv_cost(DSV_MV *vecs, DSV_PARAMS *p, int i, int j, int mx, int my, int q)
 {
     int px, py, bits;
     int b2sr;
 
     dsv_movec_pred(vecs, p, i, j, &px, &py);
-    bits = seg_bits(mx - px) + seg_bits(my - py);
-    b2sr = (256 * (q * q >> DSV_MAX_QP_BITS) * p->blk_w * p->blk_h) / (p->vidmeta->width * p->vidmeta->height);
-    bits += bits * b2sr >> 7;
-    if (sqr) {
-        bits *= bits;
+    px = mx - px;
+    py = my - py;
+    bits = seg_bits(px) + seg_bits(py);
+    if (!px || !py) {
+        bits >>= 1;
     }
+    b2sr = (q * q) / (p->max_blocks_h * p->max_blocks_v);
+    bits += bits * b2sr >> 8;
     return bits;
 }
 
@@ -476,7 +513,7 @@ dsv_neighbordif(DSV_MV *vecs, DSV_PARAMS *p, int x, int y)
 {
     int d0, d1;
     dsv_neighbordif2(vecs, p, x, y, &d0, &d1);
-    return (d0 + d1) / 3;
+    return (d0 + d1 + 2) / 4;
 }
 
 extern int
@@ -492,7 +529,9 @@ dsv_lb2(unsigned n)
     return log2;
 }
 
-/* 1 = 256 */
+/* fixed point log base 2.
+ * 1 = 256
+ */
 extern int
 dsv_flb2(unsigned n)
 {

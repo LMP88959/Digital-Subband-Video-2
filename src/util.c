@@ -138,16 +138,21 @@ conv411to420(DSV_PLANE *srcf, DSV_PLANE *dstf)
 extern void
 conv410to420(DSV_PLANE *srcf, DSV_PLANE *dstf)
 {
-    int i, j, w, h;
-    uint8_t *src, *dst;
+    int i, j;
+    uint8_t *src = srcf->data;
+    uint8_t *dst = dstf->data;
 
-    w = srcf->w * 2;
-    h = srcf->h * 2;
-    src = srcf->data;
-    dst = dstf->data;
-    for (j = 0; j < h; j++) {
-        for (i = 0; i < w; i++) {
-            dst[i + dstf->stride * j] = src[(i >> 1) + srcf->stride * (j >> 1)];
+    for (j = 0; j < dstf->h; ++j) {
+        int sy = j / 2;
+        if (sy >= srcf->h) {
+            sy = srcf->h - 1;
+        }
+        for (i = 0; i < dstf->w; ++i) {
+            int sx = i / 2;
+            if (sx >= srcf->w) {
+                sx = srcf->w - 1;
+            }
+            dst[i + j * dstf->stride] = src[sx + sy * srcf->stride];
         }
     }
 }

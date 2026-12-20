@@ -54,6 +54,7 @@ https://github.com/user-attachments/assets/37283f25-4ca7-4587-aee6-5b619301b8d0
 - lossless coding support
 - intra and inter frames with variable length closed GOP
    - no bidirectional prediction (also known as B-frames). Only forward prediction with previous picture as reference
+- adaptive overlapped block motion compensation (OBMC)
 
 ## Improvements and New Features since DSV1
 
@@ -72,7 +73,7 @@ https://github.com/user-attachments/assets/37283f25-4ca7-4587-aee6-5b619301b8d0
 ## Encoder Features (specific to this implementation of the DSV2 spec)
 
 - single pass average bitrate (ABR) or constant rate factor (CRF) rate control
-- more advanced Human Visual System (HVS) based intra block mode determination
+- advanced psychovisual rate-distortion optimization
 - new HVS based intra frame adaptive quantization
 - more complex scene change detection
 - hierarchical motion estimation

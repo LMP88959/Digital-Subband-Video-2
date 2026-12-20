@@ -38,8 +38,12 @@ dsv_mk_coefs(DSV_COEFS *c, int format, int width, int height)
     v_shift = DSV_FORMAT_V_SHIFT(format);
     chroma_width = DSV_ROUND_SHIFT(width, h_shift);
     chroma_height = DSV_ROUND_SHIFT(height, v_shift);
-    chroma_width = DSV_ROUND_POW2(chroma_width, 1);
-    chroma_height = DSV_ROUND_POW2(chroma_height, 1);
+
+    width = DSV_ROUND_POW2(width, 2);
+    height = DSV_ROUND_POW2(height, 2);
+    chroma_width = DSV_ROUND_POW2(chroma_width, 2);
+    chroma_height = DSV_ROUND_POW2(chroma_height, 2);
+
     c[0].width = width;
     c[0].height = height;
 
@@ -207,29 +211,7 @@ dsv_frame_copy(DSV_FRAME *dst, DSV_FRAME *src)
     }
 }
 
-/* 2x downsample luma plane, simple averaging */
-extern void
-dsv_ds2x_frame_luma(DSV_FRAME *dst, DSV_FRAME *src)
-{
-    int i, j;
-    DSV_PLANE *s = src->planes + 0;
-    DSV_PLANE *d = dst->planes + 0;
-
-    for (j = 0; j < d->h; j++) {
-        uint8_t *s0, *s1, *dp;
-
-        s0 = DSV_GET_LINE(s, (j << 1));
-        s1 = DSV_GET_LINE(s, 1 + (j << 1));
-        dp = DSV_GET_LINE(d, j);
-
-        for (i = 0; i < d->w; i++) {
-            dp[i] = DSV_UAVG4(s0[0], s0[1], s1[0], s1[1]);
-            s0 += 2;
-            s1 += 2;
-        }
-    }
-}
-
+/* 2x downsample, simple averaging */
 extern void
 dsv_ds2x_frame(DSV_FRAME *dst, DSV_FRAME *src)
 {
@@ -238,18 +220,39 @@ dsv_ds2x_frame(DSV_FRAME *dst, DSV_FRAME *src)
     for (c = 0; c < 3; c++) {
         DSV_PLANE *s = src->planes + c;
         DSV_PLANE *d = dst->planes + c;
+        int w2 = s->w >> 1;
+        int h2 = s->h >> 1;
+        int odd_w = s->w & 1;
+        int odd_h = s->h & 1;
 
-        for (j = 0; j < d->h; j++) {
+        for (j = 0; j < h2; j++) {
             uint8_t *s0, *s1, *dp;
 
             s0 = DSV_GET_LINE(s, (j << 1));
             s1 = DSV_GET_LINE(s, 1 + (j << 1));
             dp = DSV_GET_LINE(d, j);
 
-            for (i = 0; i < d->w; i++) {
+            for (i = 0; i < w2; i++) {
                 dp[i] = DSV_UAVG4(s0[0], s0[1], s1[0], s1[1]);
                 s0 += 2;
                 s1 += 2;
+            }
+            if (odd_w) {
+                dp[w2] = ((s0[0] + s1[0] + 1) >> 1);
+            }
+        }
+        if (odd_h) {
+            uint8_t *s0, *dp;
+
+            s0 = DSV_GET_LINE(s, h2 << 1);
+            dp = DSV_GET_LINE(d, h2);
+
+            for (i = 0; i < w2; i++) {
+                dp[i] = ((s0[0] + s0[1] + 1) >> 1);
+                s0 += 2;
+            }
+            if (odd_w) {
+                dp[w2] = s0[0];
             }
         }
     }
@@ -408,16 +411,6 @@ extend_plane(DSV_FRAME *frame, int p)
 }
 
 extern DSV_FRAME *
-dsv_extend_frame_luma(DSV_FRAME *frame)
-{
-    if (!frame->border || (DSV_FRAME_BORDER <= 0)) {
-        return frame;
-    }
-    extend_plane(frame, 0);
-    return frame;
-}
-
-extern DSV_FRAME *
 dsv_extend_frame(DSV_FRAME *frame)
 {
     int i;
@@ -429,16 +422,4 @@ dsv_extend_frame(DSV_FRAME *frame)
         extend_plane(frame, i);
     }
     return frame;
-}
-
-extern void
-dsv_plane_xy(DSV_FRAME *frame, DSV_PLANE *out, int c, int x, int y)
-{
-    DSV_PLANE *p = frame->planes + c;
-
-    out->format = p->format;
-    out->data = DSV_GET_XY(p, x, y);
-    out->stride = p->stride;
-    out->w = MAX(0, p->w - x);
-    out->h = MAX(0, p->h - y);
 }

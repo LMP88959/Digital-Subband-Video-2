@@ -117,17 +117,28 @@ decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, DSV_BUF *buf, int *stat
     DSV_PARAMS *params = &img->params;
     DSV_BS bs[DSV_SUB_NSUB];
     DSV_ZBRLE rle, prrle;
+    DSV_ZBRLE *mvxrle = NULL, *mvyrle = NULL;
     int i, j;
+    int adv_mv_coding = (params->reserved & DSV_ADV_MV_CODING_BIT);
+    unsigned vkx = 0, vavgx = 0;
+    unsigned vky = 0, vavgy = 0;
 
+    if (adv_mv_coding) {
+        mvxrle = dsv_alloc(sizeof(*mvxrle));
+        mvyrle = dsv_alloc(sizeof(*mvyrle));
+    }
     dsv_bs_align(inbs);
 
-    for (i = 0; i < DSV_SUB_NSUB; i++) {
+    for (i = 0; i < (adv_mv_coding ? DSV_SUB_NSUB : (DSV_SUB_NSUB - 2)); i++) {
         int len;
 
         len = dsv_bs_get_ueg(inbs);
         dsv_bs_align(inbs);
-
-        if (i == DSV_SUB_MODE) {
+        if (adv_mv_coding && (i == DSV_SUB_VF_X)) {
+            dsv_bs_init_rle(mvxrle, buf->data + dsv_bs_ptr(inbs));
+        } else if (adv_mv_coding && (i == DSV_SUB_VF_Y)) {
+            dsv_bs_init_rle(mvyrle, buf->data + dsv_bs_ptr(inbs));
+        } else if (i == DSV_SUB_MODE) {
             dsv_bs_init_rle(&rle, buf->data + dsv_bs_ptr(inbs));
         } else if (i == DSV_SUB_EPRM) {
             dsv_bs_init_rle(&prrle, buf->data + dsv_bs_ptr(inbs));
@@ -174,8 +185,32 @@ decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, DSV_BUF *buf, int *stat
                     px = DSV_SAR_R(px, 2);
                     py = DSV_SAR_R(py, 2);
                 }
-                mv->u.mv.x = dsv_bs_get_seg(bs + DSV_SUB_MV_X) + px;
-                mv->u.mv.y = dsv_bs_get_seg(bs + DSV_SUB_MV_Y) + py;
+                if (adv_mv_coding) {
+                    int not_predicted;
+
+                    not_predicted = dsv_bs_get_rle(mvxrle);
+                    if (stats[DSV_MVX_FLAG_STAT] == DSV_ZERO_MARKER) {
+                        not_predicted = !not_predicted;
+                    }
+                    if (not_predicted) {
+                        mv->u.mv.x = dsv_bs_get_nrice(bs + DSV_SUB_MV_X, &vkx, &vavgx) + px;
+                    } else {
+                        mv->u.mv.x = px;
+                    }
+                    not_predicted = dsv_bs_get_rle(mvyrle);
+                    if (stats[DSV_MVY_FLAG_STAT] == DSV_ZERO_MARKER) {
+                        not_predicted = !not_predicted;
+                    }
+                    if (not_predicted) {
+                        mv->u.mv.y = dsv_bs_get_nrice(bs + DSV_SUB_MV_Y, &vky, &vavgy) + py;
+                    } else {
+                        mv->u.mv.y = py;
+                    }
+                } else {
+                    mv->u.mv.x = dsv_bs_get_seg(bs + DSV_SUB_MV_X) + px;
+                    mv->u.mv.y = dsv_bs_get_seg(bs + DSV_SUB_MV_Y) + py;
+                }
+
                 if (DSV_MV_IS_INTRA(mv)) {
                     mv->u.mv.x *= 4; /* rescale to qpel */
                     mv->u.mv.y *= 4;
@@ -196,9 +231,14 @@ decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, DSV_BUF *buf, int *stat
             }
         }
     }
-
     dsv_bs_end_rle(&rle, 1);
     dsv_bs_end_rle(&prrle, 1);
+    if (adv_mv_coding) {
+        dsv_bs_end_rle(mvxrle, 1);
+        dsv_bs_end_rle(mvyrle, 1);
+        dsv_free(mvxrle);
+        dsv_free(mvyrle);
+    }
 }
 
 /* B.2.3.1 Stability Blocks */
@@ -358,7 +398,20 @@ draw_info(DSV_IMAGE *img, DSV_FRAME *dst, DSV_MV *mvs, int mode, int isP)
                 }
             }
             if (mv && isP && (mode & DSV_DRAW_MOVECS) && !(img->blockdata[i + j * p->nblocks_h] & DSV_IS_SKIP)) {
-                drawvec(lp, x, y, mv->u.mv.x, mv->u.mv.y, bw, bh);
+                int fpx, fpy, dmx, dmy;
+                fpx = DSV_SAR(mv->u.mv.x, 2);
+                fpy = DSV_SAR(mv->u.mv.y, 2);
+                dmx = fpx;
+                dmy = fpy;
+                if (DSV_IS_SUBPEL(mv)) {
+                    if (dmx == 0) {
+                        dmx = mv->u.mv.x;
+                    }
+                    if (dmy == 0) {
+                        dmy = mv->u.mv.y;
+                    }
+                }
+                drawvec(lp, x, y, dmx, dmy, bw, bh);
             }
             if (mv && isP && (mode & DSV_DRAW_IBLOCK)) {
                 if (mode == DSV_DRAW_IBLOCK && mv->submask) {
@@ -455,6 +508,7 @@ dsv_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
     int stats[DSV_MAX_STAT];
     DSV_COEFS coefs[3];
     unsigned xf_buf_sz;
+    int fw, fh;
 
     *fn = ~(DSV_FNUM) 0;
 
@@ -497,7 +551,6 @@ dsv_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
     img->refcount = 1;
 
     img->params.vidmeta = meta;
-
     subsamp = meta->subsamp;
 
     p = &img->params;
@@ -520,8 +573,10 @@ dsv_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
         dsv_buf_free(buffer);
         return DSV_DEC_ERROR;
     }
-    p->nblocks_h = DSV_UDIV_ROUND_UP(meta->width, p->blk_w);
-    p->nblocks_v = DSV_UDIV_ROUND_UP(meta->height, p->blk_h);
+    fw = meta->width;
+    fh = meta->height;
+    p->nblocks_h = DSV_UDIV_ROUND_UP(fw, p->blk_w);
+    p->nblocks_v = DSV_UDIV_ROUND_UP(fh, p->blk_h);
 
     /* read statistics bits + filter flag + quant */
     dsv_bs_align(&bs);
@@ -540,6 +595,10 @@ dsv_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
     p->lossless = (quant == 1);
     if (dsv_bs_get_bit(&bs)) {
         p->reserved = dsv_bs_get_bits(&bs, 15);
+        if (p->reserved & DSV_ADV_MV_CODING_BIT) {
+            stats[DSV_MVX_FLAG_STAT] = dsv_bs_get_bit(&bs);
+            stats[DSV_MVY_FLAG_STAT] = dsv_bs_get_bit(&bs);
+        }
     } else {
         p->reserved = 0;
     }
@@ -557,14 +616,19 @@ dsv_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
     /* B.2.3.5 Image Data */
     dsv_bs_align(&bs);
 
-    residual = dsv_mk_frame(subsamp, meta->width, meta->height, 1);
+    residual = dsv_mk_frame(subsamp, fw, fh, 1);
     fm.params = p;
     fm.blockdata = img->blockdata;
     fm.isP = p->has_ref;
     fm.fnum = fno;
+    fm.psyfac[DSV_SUBBAND_LL] = 0;
+    fm.psyfac[DSV_SUBBAND_LH] = dsv_spatial_psy_factor(fm.params, DSV_SUBBAND_LH);
+    fm.psyfac[DSV_SUBBAND_HL] = dsv_spatial_psy_factor(fm.params, DSV_SUBBAND_HL);
+    fm.psyfac[DSV_SUBBAND_HH] = dsv_spatial_psy_factor(fm.params, DSV_SUBBAND_HH);
 
     /* (re)allocate if image is larger than what we currently have allocated */
-    xf_buf_sz = ((meta->width + 2) * (meta->height + 2)) + MAX(meta->width, meta->height);
+    xf_buf_sz = (DSV_ROUND_POW2(fw, 2) + 2) * (DSV_ROUND_POW2(fh, 2) + 2) + MAX(DSV_ROUND_POW2(fw, 2), DSV_ROUND_POW2(fh, 2));
+
     if (d->transform_buf_sz < xf_buf_sz) {
         d->transform_buf_sz = xf_buf_sz;
         if (d->transform_buf) {
@@ -579,26 +643,25 @@ dsv_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
     fm.transform_buf = d->transform_buf;
 
     /* B.2.3.5 Image Data - Plane Decoding */
-    dsv_mk_coefs(coefs, subsamp, meta->width, meta->height);
+    dsv_mk_coefs(coefs, subsamp, fw, fh);
 
     for (i = 0; i < 3; i++) {
         fm.cur_plane = i;
         if (dsv_decode_plane(&bs, &coefs[i], quant, &fm)) {
             dsv_inv_sbt(&residual->planes[i], &coefs[i], quant, &fm);
-            if (!fm.isP) {
-                dsv_intra_filter(quant, p, &fm, i, &residual->planes[i], do_filter);
-            }
         } else {
             DSV_ERROR(("decoding error in plane %d", i));
         }
     }
-
+    if (!fm.isP) {
+        dsv_intra_filter(quant, p, &fm, &residual->planes[0], do_filter);
+    }
     *fn = fno;
 
     img->refcount++;
 
     if (!img->out_frame) {
-        img->out_frame = dsv_mk_frame(subsamp, meta->width, meta->height, 1);
+        img->out_frame = dsv_mk_frame(subsamp, fw, fh, 1);
     }
     if (p->has_ref) {
         DSV_IMAGE *ref = d->ref;
@@ -613,7 +676,6 @@ dsv_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
         p->temporal_mc = DSV_TEMPORAL_MC(fno);
         dsv_add_pred(mvs, &fm, quant, residual, img->out_frame, ref->ref_frame, do_filter);
 #endif
-
     } else {
         dsv_frame_copy(img->out_frame, residual);
     }

@@ -19,13 +19,13 @@
 #define IS_P    (fm->isP)
 #define IS_LUMA (fm->cur_plane == 0)
 
-#define LLI_CONDITION  (IS_LUMA  && !IS_P && (l == 4))
+#define LLI_CONDITION  (IS_LUMA  && !IS_P && (l == 3 || l == 4))
 #define L2A_CONDITION  (IS_LUMA  && !IS_P && (l == 2))
 #define CC_CONDITION   (!IS_LUMA && !IS_P && (l >= 1 && l <= (lvls - 2)))
 #define L1_CONDITION   (IS_LUMA  && !IS_P && (l == 1))
 
 /* overflow safety */
-#define OVF_SAFETY_CONDITION (l >= 11 && l >= (lvls - 3) && !fm->params->lossless)
+#define OVF_SAFETY_CONDITION (l >= 5 && !fm->params->lossless)
 
 /* C.3 Subband Transforms
  *
@@ -35,7 +35,7 @@
  *        Asymmetric Subband Filter.
  *    - the second highest frequency level of the luma plane has
  *        support for adaptive filtering.
- *    - the fourth highest frequency level of the luma plane does not use Haar.
+ *    - the third and fourth highest frequency levels of the luma plane do not use Haar.
  *    - chroma is mostly non-Haar.
  *
  * The second level is very important psychovisually. It is the 'bridge' between
@@ -61,14 +61,179 @@ cpysub(DSV_SBC *dst, DSV_SBC *src, unsigned w, unsigned h, unsigned stride)
 
 /* C.3 Rounding Division */
 static int
-round8(int v)
+rounded_div(int v, int d)
 {
-    return (v + (v < 0 ? -4 : 4)) / 8;
+    return (v + (v < 0 ? -(d / 2) : (d / 2))) / d;
 }
+
+static int
+truncated_div(int v, int d)
+{
+    return v / d;
+}
+
+#define select_div(v, d, trunc) ((trunc) ? truncated_div(v, d) : rounded_div(v, d))
 
 /* pos/neg reflect */
 #define RP(i, n, s) (((i) >= (n) ? (2 * (n) - (i) - 2) : (i)) * (s))
 #define RN(i, s) (((i) < 0 ? -(i) : (i)) * (s))
+#define RNP(i, n, s) ((i) < 0 ? RN((i), (s)) : RP((i), (n), (s)))
+
+#define IN_BOUNDS(index, length) ((unsigned)(index) < (unsigned)(length))
+
+#define LOOP_SUMDIV(beg, end, dst, op, src0, src1, div) do {         \
+        for (x = (beg); x < (end); x++) {                            \
+            (dst)[x] op truncated_div((src0)[x] + (src1)[x], div);   \
+        }                                                            \
+    } while (0)
+
+#define FWD_FILTER_ROW(dstp, srcp, width, l_end, h_beg, scaleL, scaleH)                                   \
+    do {                                                                                                  \
+        for (x = 0; x < (l_end); x++) {                                                                   \
+            srcp[x] = dstp[x * 2];                                                                        \
+            srcp[x + (h_beg)] = dstp[x * 2 + 1];                                                          \
+        }                                                                                                 \
+        if ((width) & 1) {                                                                                \
+            srcp[x] = dstp[x * 2];                                                                        \
+        }                                                                                                 \
+        for (x = 0; x < (h_beg - 1); x++) {                                                               \
+            dstp[(h_beg) + x] = srcp[(h_beg) + x] + truncated_div(-(srcp[x] + srcp[x + 1]), 2);           \
+        }                                                                                                 \
+        if (!((width) & 1)) {                                                                             \
+            dstp[(h_beg) + x] = srcp[(h_beg) + x] - srcp[x];                                              \
+        }                                                                                                 \
+        dstp[0] = (srcp[0] + truncated_div(dstp[(h_beg)], 2)) * (scaleL);                                 \
+        for (x = 1; x < (l_end); x++) {                                                                   \
+            dstp[x] = (srcp[x] + truncated_div(dstp[(h_beg) + x - 1] + dstp[(h_beg) + x], 4)) * (scaleL); \
+        }                                                                                                 \
+        if ((width) & 1) {                                                                                \
+            dstp[(l_end)] = (srcp[(l_end)] + truncated_div(dstp[(h_beg) + (l_end) - 1], 2)) * (scaleL);   \
+        }                                                                                                 \
+        for (x = (h_beg); x < (width); x++) {                                                             \
+            dstp[x] *= (scaleH);                                                                          \
+        }                                                                                                 \
+    } while (0)
+
+#define INV_FILTER_ROW(dstp, srcp, width, l_end, h_beg, scaleL, scaleH, trunc)   \
+    do {                                                                         \
+        for (x = 0; x < (l_end); x++) {                                          \
+            srcp[x * 2] = select_div(dstp[x], (scaleL), (trunc));                \
+            srcp[x * 2 + 1] = select_div(dstp[x + (h_beg)], (scaleH), (trunc));  \
+        }                                                                        \
+        if ((width) & 1) {                                                       \
+            srcp[x * 2] = select_div(dstp[x], (scaleL), (trunc));                \
+        }                                                                        \
+        dstp[0] = srcp[0] - truncated_div(srcp[1], 2);                           \
+        for (x = 2; x < (width) - 1; x += 2) {                                   \
+            dstp[x] = srcp[x] - truncated_div(srcp[x - 1] + srcp[x + 1], 4);     \
+            dstp[x - 1] = srcp[x - 1] + truncated_div(dstp[x - 2] + dstp[x], 2); \
+        }                                                                        \
+        if ((width) & 1) {                                                       \
+            dstp[x] = srcp[x] - truncated_div(srcp[x - 1], 2);                   \
+            dstp[x - 1] = srcp[x - 1] + truncated_div(dstp[x - 2] + dstp[x], 2); \
+        } else {                                                                 \
+            dstp[x - 1] = srcp[x - 1] + dstp[x - 2];                             \
+        }                                                                        \
+    } while (0)
+
+/* faster 2D DWT that takes better advantage of cache locality */
+#define FWD_FILTER_LVL(src_img, line_tmp, tmp_img, width, height, stride, scaleL, scaleH) \
+    do {                                                                                  \
+        DSV_SBC *img = (src_img);                                                         \
+        DSV_SBC *line = (line_tmp);                                                       \
+        DSV_SBC *tmp = (tmp_img);                                                         \
+        int l_end = (width) >> 1;                                                         \
+        int h_beg = ((width) + 1) >> 1;                                                   \
+        int n_lo = ((height) + 1) >> 1;                                                   \
+        int x, y;                                                                         \
+        DSV_SBC *r0, *r1, *r2, *r3;                                                       \
+        r0 = img + RN(-3, stride);                                                        \
+        r1 = img + RN(-2, stride);                                                        \
+        for (y = -2; y < (height); y += 2) {                                              \
+            r2 = img + RNP(y + 1, height, stride);                                        \
+            r3 = img + RNP(y + 2, height, stride);                                        \
+            if (IN_BOUNDS(y + 1, height)) {                                               \
+                FWD_FILTER_ROW(r2, line, width, l_end, h_beg, scaleL, scaleH);            \
+            }                                                                             \
+            if (IN_BOUNDS(y + 2, height)) {                                               \
+                FWD_FILTER_ROW(r3, line, width, l_end, h_beg, scaleL, scaleH);            \
+            }                                                                             \
+            if (IN_BOUNDS(y + 1, height)) {                                               \
+                LOOP_SUMDIV(0, width, r2, -=, r1, r3, 2);                                 \
+            }                                                                             \
+            if (IN_BOUNDS(y + 0, height)) {                                               \
+                LOOP_SUMDIV(0, width, r1, +=, r0, r2, 4);                                 \
+            }                                                                             \
+            r0 = r2;                                                                      \
+            r1 = r3;                                                                      \
+        }                                                                                 \
+        for (y = 0; y < n_lo; y++) {                                                      \
+            DSV_SBC *srcp = img + (2 * y) * (stride);                                     \
+            DSV_SBC *dstp = tmp + y * (width);                                            \
+            for (x = 0; x < (width); x++) {                                               \
+                dstp[x] = srcp[x] * (scaleL);                                             \
+            }                                                                             \
+        }                                                                                 \
+        for (y = 0; y < (height) / 2; y++) {                                              \
+            DSV_SBC *srcp = img + (2 * y + 1) * (stride);                                 \
+            DSV_SBC *dstp = tmp + (n_lo + y) * (width);                                   \
+            for (x = 0; x < (width); x++) {                                               \
+                dstp[x] = srcp[x] * (scaleH);                                             \
+            }                                                                             \
+        }                                                                                 \
+        for (y = 0; y < (height); y++) {                                                  \
+            memcpy(img + y * (stride), tmp + y * (width), (width) * sizeof(*tmp));        \
+        }                                                                                 \
+    } while (0)
+
+#define INV_FILTER_LVL(src_img, tmp_line, tmp_img, width, height, stride, scaleL, scaleH, trunc) \
+    do {                                                                                         \
+        DSV_SBC *img = (src_img);                                                                \
+        DSV_SBC *line = (tmp_line);                                                              \
+        DSV_SBC *tmp = (tmp_img);                                                                \
+        int l_end = (width) >> 1;                                                                \
+        int h_beg = ((width) + 1) >> 1;                                                          \
+        int n_lo = ((height) + 1) >> 1;                                                          \
+        int x, y;                                                                                \
+        DSV_SBC *r0, *r1, *r2, *r3;                                                              \
+        for (y = 0; y < n_lo; y++) {                                                             \
+            DSV_SBC *srcp = img + y * (stride);                                                  \
+            DSV_SBC *dstp = tmp + (2 * y) * (width);                                             \
+            for (x = 0; x < (width); x++) {                                                      \
+                dstp[x] = select_div(srcp[x], (scaleL), (trunc));                                \
+            }                                                                                    \
+        }                                                                                        \
+        for (y = 0; y < (height) / 2; y++) {                                                     \
+            DSV_SBC *srcp = img + (n_lo + y) * (stride);                                         \
+            DSV_SBC *dstp = tmp + (2 * y + 1) * (width);                                         \
+            for (x = 0; x < (width); x++) {                                                      \
+                dstp[x] = select_div(srcp[x], (scaleH), (trunc));                                \
+            }                                                                                    \
+        }                                                                                        \
+        for (y = 0; y < (height); y++) {                                                         \
+            memcpy(img + y * (stride), tmp + y * (width), (width) * sizeof(*tmp));               \
+        }                                                                                        \
+        r0 = img + RN(-2, stride);                                                               \
+        r1 = img + RN(-1, stride);                                                               \
+        for (y = -1; y <= (height); y += 2) {                                                    \
+            r2 = img + RNP(y + 1, height, stride);                                               \
+            r3 = img + RNP(y + 2, height, stride);                                               \
+            if (y + 1 < (height)) {                                                              \
+                LOOP_SUMDIV(0, width, r2, -=, r1, r3, 4);                                        \
+            }                                                                                    \
+            if (IN_BOUNDS(y, height)) {                                                          \
+                LOOP_SUMDIV(0, width, r1, +=, r0, r2, 2);                                        \
+            }                                                                                    \
+            if (IN_BOUNDS(y - 1, height)) {                                                      \
+                INV_FILTER_ROW(r0, line, width, l_end, h_beg, scaleL, scaleH, trunc);            \
+            }                                                                                    \
+            if (IN_BOUNDS(y, height)) {                                                          \
+                INV_FILTER_ROW(r1, line, width, l_end, h_beg, scaleL, scaleH, trunc);            \
+            }                                                                                    \
+            r0 = r2;                                                                             \
+            r1 = r3;                                                                             \
+        }                                                                                        \
+    } while (0)
 
 /* filter defines, 'x' means any character
  *
@@ -105,40 +270,33 @@ round8(int v)
       out[(n - 1) / 2 * so] = in[(n - 1) * si] * scaleL;    \
   }
 
-#define UNSCALE_UNPACK(in, out, scaleL, scaleH, n, si, so)  \
-  for (i = 0; i < even_n; i += 2) {                         \
-      out[(i + 0) * so] = in[(i +    0) / 2 * si] / scaleL; \
-      out[(i + 1) * so] = in[(i + half) / 2 * si] / scaleH; \
-  }                                                         \
-  if (n & 1) {                                              \
-      out[(n - 1) * so] = in[(n - 1) / 2 * si] / scaleL;    \
+#define UNSCALE_UNPACK(in, out, scaleL, scaleH, n, si, so, trunc)             \
+  for (i = 0; i < even_n; i += 2) {                                           \
+      out[(i + 0) * so] = select_div(in[(i +    0) / 2 * si], scaleL, trunc); \
+      out[(i + 1) * so] = select_div(in[(i + half) / 2 * si], scaleH, trunc); \
+  }                                                                           \
+  if (n & 1) {                                                                \
+      out[(n - 1) * so] = select_div(in[(n - 1) / 2 * si], scaleL, trunc);    \
   }
 
 /* simple 3 tap low/high pass filters */
-#define DO_SIMPLE_HI(v, op, s)                                \
-  for (i = 1; i < n - 1; i += 2) {                            \
-      v[i * s] op (v[(i - 1) * s] + v[(i + 1) * s] + 1) >> 1; \
-  }                                                           \
-  if (!(n & 1)) {                                             \
-      v[(n - 1) * s] op v[(n - 2) * s];                       \
+#define DO_SIMPLE_HI(v, op, s)                                                \
+  for (i = 1; i < n - 1; i += 2) {                                            \
+      v[i * s] op truncated_div(v[(i - 1) * s] + v[(i + 1) * s], 2);          \
+  }                                                                           \
+  if (!(n & 1)) {                                                             \
+      v[(n - 1) * s] op v[(n - 2) * s];                                       \
   }
-
-#define DO_SIMPLE_LO(v, op, s)                                 \
-  v[0] op v[s] >> 1;                                           \
-  for (i = 2; i < even_n; i += 2) {                            \
-      v[i * s] op (v[(i - 1) * s] + v[(i + 1) * s] + 2) >> 2;  \
-  }
-
 
 /* 5 tap low/high pass filters with/without adaptive ringing */
 #define MAKE_5_TAP(v, C0, CA, CS, op, s)            \
-  v[i * s] op (-v[RN(i - 3, s)] +                   \
+  v[i * s] op truncated_div(-v[RN(i - 3, s)] +      \
           C0 * (v[(i - 1) * s] + v[(i + 1) * s]) -  \
-                v[RP(i + 3, n, s)] + CA) >> CS
+                v[RP(i + 3, n, s)], (1 << CS))
 
 #define DO_5_TAP_LO_A(v, C0, CA, CS, R0, RA, RS, op, s)             \
   delta *= 2;                                                       \
-  v[0] op v[s] >> 1;                                                \
+  v[0] op truncated_div(v[s], 2);                                   \
   for (i = 2; i < even_n; i += 2) {                                 \
       int bv = sb[(sbp >> DSV_BLOCK_INTERP_P) * sbs];               \
       if (bv & DSV_IS_RINGING) {                                    \
@@ -208,43 +366,21 @@ round8(int v)
 #define HPF_GEN_D 0
 #define HPF_GEN_E 0
 
-#define HPFA 64
-#define HPFB 32
-#define HPFC 0
-#define HPFD 0
-#define HPFE 0
-
 #define ASFNORM 7
 
-#define ASF7R9H3_LO(i, vs, s, coef) \
-                  (coef##A *  vs[RN(i + 0, s)] \
+#define ASF_A_LO(i, vs, s, coef)                                      \
+                  (coef##A *  vs[RN(i + 0, s)]                        \
                  + coef##B * (vs[RN(i - 1, s)] + vs[RP(i + 1, n, s)]) \
                  - coef##C * (vs[RN(i - 2, s)] + vs[RP(i + 2, n, s)]) \
                  - coef##D * (vs[RN(i - 3, s)] + vs[RP(i + 3, n, s)]) \
                  + coef##E * (vs[RN(i - 4, s)] + vs[RP(i + 4, n, s)]))
 
-#define ASF7R9H3_HI(i, vs, s, coef) \
-                  (coef##A *  vs[RN(i + 0, s)] \
+#define ASF_A_HI(i, vs, s, coef)                                      \
+                  (coef##A *  vs[RN(i + 0, s)]                        \
                  - coef##B * (vs[RN(i - 1, s)] + vs[RP(i + 1, n, s)]) \
                  - coef##C * (vs[RN(i - 2, s)] + vs[RP(i + 2, n, s)]) \
                  + coef##D * (vs[RN(i - 3, s)] + vs[RP(i + 3, n, s)]) \
                  + coef##E * (vs[RN(i - 4, s)] + vs[RP(i + 4, n, s)]))
-
-static void
-dwt_forward(DSV_SBC *io, int n)
-{
-    int i, even_n = n & ~1;
-    DO_SIMPLE_HI(io, -=, 1);
-    DO_SIMPLE_LO(io, +=, 1);
-}
-
-static void
-dwt_inverse(DSV_SBC *io, int n)
-{
-    int i, even_n = n & ~1;
-    DO_SIMPLE_LO(io, -=, 1);
-    DO_SIMPLE_HI(io, +=, 1);
-}
 
 static void
 filterL2_a(DSV_SBC *out, DSV_SBC *in, int n, int s, uint8_t *sb, int delta, int sbs)
@@ -259,16 +395,12 @@ static void
 ifilterL2_a(DSV_SBC *out, DSV_SBC *in, int n, int s, uint8_t *sb, int delta, int sbs)
 {
     int i, sbp = 0, even_n = n & ~1, half = n + (n & 1);
-    UNSCALE_UNPACK(in, out, 2, 2, n, s, s);
+    UNSCALE_UNPACK(in, out, 2, 2, n, s, s, 0);
     DO_5_TAP_LO_A(out, S20, S2A, S2S, R20, R2A, R2S, -=, s);
     DO_SIMPLE_HI(out, +=, s);
 }
 
-/* ASF7R9H3 asymmetric subband filter.
- * ASF7R9H3
- *   7 is the number of standard lowpass filter taps
- *   9 is the number of ringing mode lowpass filter taps
- *   3 is the number of standard highpass filter taps
+/* ASF_A adaptive asymmetric subband filter.
  *
  * 'n' is guaranteed to be even here because this is the highest freq subband
  * (full frame size) and is only applied to the luma plane (which the spec
@@ -297,99 +429,52 @@ filterL1(DSV_SBC *out, DSV_SBC *in, int n, int s, int quant)
     for (i = 1; i < n - 2; i += 2) {
         switch (quant_category) {
             case 0: /* very high -- q90+ */
-                L = ASF7R9H3_LO((i - 1), in, s, LPF_VHI_);
-                H = ASF7R9H3_HI((i - 0), in, s, HPF_VHI_);
+                L = ASF_A_LO((i - 1), in, s, LPF_VHI_);
+                H = ASF_A_HI((i - 0), in, s, HPF_VHI_);
                 break;
             case 1: /* high -- q70+ */
-                L = ASF7R9H3_LO((i - 1), in, s, LPF_HI_);
-                H = ASF7R9H3_HI((i - 0), in, s, HPF_GEN_);
+                L = ASF_A_LO((i - 1), in, s, LPF_HI_);
+                H = ASF_A_HI((i - 0), in, s, HPF_GEN_);
                 break;
             case 2: /* medium-high -- q50+ */
-                L = ASF7R9H3_LO((i - 1), in, s, LPF_MHI_);
-                H = ASF7R9H3_HI((i - 0), in, s, HPF_GEN_);
+                L = ASF_A_LO((i - 1), in, s, LPF_MHI_);
+                H = ASF_A_HI((i - 0), in, s, HPF_GEN_);
                 break;
             case 3: /* medium -- q40+ */
-                L = ASF7R9H3_LO((i - 1), in, s, LPF_MED_);
-                H = ASF7R9H3_HI((i - 0), in, s, HPF_GEN_);
+                L = ASF_A_LO((i - 1), in, s, LPF_MED_);
+                H = ASF_A_HI((i - 0), in, s, HPF_GEN_);
                 break;
             case 4: /* medium-low -- q30+ */
-                L = ASF7R9H3_LO((i - 1), in, s, LPF_MLO_);
-                H = ASF7R9H3_HI((i - 0), in, s, HPF_GEN_);
+                L = ASF_A_LO((i - 1), in, s, LPF_MLO_);
+                H = ASF_A_HI((i - 0), in, s, HPF_GEN_);
                 break;
             case 5: /* low -- q20+ */
-                L = ASF7R9H3_LO((i - 1), in, s, LPF_LO_);
-                H = ASF7R9H3_HI((i - 0), in, s, HPF_GEN_);
+                L = ASF_A_LO((i - 1), in, s, LPF_LO_);
+                H = ASF_A_HI((i - 0), in, s, HPF_GEN_);
                 break;
             case 6: /* very low -- the rest */
-                L = ASF7R9H3_LO((i - 1), in, s, LPF_VLO_);
-                H = ASF7R9H3_HI((i - 0), in, s, HPF_GEN_);
+                L = ASF_A_LO((i - 1), in, s, LPF_VLO_);
+                H = ASF_A_HI((i - 0), in, s, HPF_GEN_);
                 break;
         }
-        out[(i + 0) / 2 * s] = (L + (1 << (ASFNORM - 2))) >> (ASFNORM - 1);
-        out[(i + n) / 2 * s] = (H + (1 << (ASFNORM - 4))) >> (ASFNORM - 3);
+        out[(i + 0) / 2 * s] = truncated_div(L, (1 << (ASFNORM - 1)));
+        out[(i + n) / 2 * s] = truncated_div(H, (1 << (ASFNORM - 3)));
     }
     /* deal with edges */
-    in[1 * s] -= (in[0 * s] + in[2 * s] + 1) >> 1;
-    in[(n - 3) * s] -= (in[(n - 4) * s] + in[(n - 2) * s] + 1) >> 1;
+    in[1 * s] -= truncated_div(in[0 * s] + in[2 * s], 2);
+    in[(n - 3) * s] -= truncated_div(in[(n - 4) * s] + in[(n - 2) * s], 2);
     if (!(n & 1)) {
         in[(n - 1) * s] -= in[(n - 2) * s];
     }
-    in[0 * s] += in[1 * s] >> 1;
-    in[2 * s] += (in[1 * s] + in[3 * s] + 2) >> 2;
-    in[(n - 2) * s] += (in[(n - 3) * s] + in[(n - 1) * s] + 2) >> 2;
+    in[0 * s] += truncated_div(in[1 * s], 2);
+    in[2 * s] += truncated_div(in[1 * s] + in[3 * s], 4);
+    in[(n - 2) * s] += truncated_div(in[(n - 3) * s] + in[(n - 1) * s], 4);
 
     out[0 / 2 * s] = in[0 * s] * 2;
     out[n / 2 * s] = in[1 * s] * 4;
 
     out[((n - 2) + 0) / 2 * s] = in[((n - 2) + 0) * s] * 2;
     out[((n - 2) + n) / 2 * s] = in[((n - 2) + 1) * s] * 4;
-}
-
-/* for performance reasons, vertical/column transforms first copy the column into
- * a linear buffer, transform the linear buffer, and then copy back to the column
- */
-#define fwd_2d(tmpbuf, img, width, height, stride, filter, scaleL, scaleH) \
-{ \
-    int i, x, y; \
-    DSV_SBC *tmp = tmpbuf; \
-    for (y = 0; y < height; y++) { \
-        DSV_SBC *row = img + y * stride; \
-        int even_n = width & ~1, half = width + (width & 1); \
-        memcpy(tmp, row, width * sizeof(*tmp)); \
-        filter(tmp, width); \
-        SCALE_PACK(tmp, row, scaleL, scaleH, width, 1, 1); \
-    } \
-    for (x = 0; x < width; x++) { \
-        DSV_SBC *col = img + x; \
-        int even_n = height & ~1, half = height + (height & 1); \
-        for (y = 0; y < height; y++) { \
-            tmp[y] = img[y * stride + x]; \
-        } \
-        filter(tmp, height); \
-        SCALE_PACK(tmp, col, scaleL, scaleH, height, 1, stride); \
-    } \
-}
-
-#define inv_2d(tmpbuf, img, width, height, stride, ifilter, scaleL, scaleH) \
-{ \
-    int i, x, y; \
-    DSV_SBC *tmp = tmpbuf; \
-    for (x = 0; x < width; x++) { \
-        DSV_SBC *col = img + x; \
-        int even_n = height & ~1, half = height + (height & 1); \
-        UNSCALE_UNPACK(col, tmp, scaleL, scaleH, height, stride, 1); \
-        ifilter(tmp, height); \
-        for (y = 0; y < height; y++) { \
-            img[y * stride + x] = tmp[y]; \
-        } \
-    } \
-    for (y = 0; y < height; y++) { \
-        int even_n = width & ~1, half = width + (width & 1); \
-        DSV_SBC *row = img + y * stride; \
-        UNSCALE_UNPACK(row, tmp, scaleL, scaleH, width, 1, 1); \
-        ifilter(tmp, width); \
-        memcpy(row, tmp, width * sizeof(*tmp)); \
-    } \
 }
 
 static void
@@ -457,7 +542,7 @@ inv_L2a_2d(DSV_SBC *tmp, DSV_SBC *in, int sW, int sH, int lvl, DSV_FMETA *fm)
 }
 
 static void
-fwd(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl, int ovf_safety)
+fwd(DSV_SBC *src, DSV_SBC *dst_ll, DSV_SBC *dst, int width, int height, int lvl, int ovf_safety)
 {
     int x, y, woff, hoff, ws, hs, oddw, oddh;
     int x0, x1, x2, x3;
@@ -475,7 +560,7 @@ fwd(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl, int ovf_safety)
     n2x2_w = ws - oddw;
     n2x2_h = hs - oddh;
 
-    dpLL = dst;
+    dpLL = dst_ll;
     dpLH = dst + woff;
     dpHL = dst + hoff * width;
     dpHH = dst + woff + hoff * width;
@@ -543,15 +628,14 @@ fwd(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl, int ovf_safety)
             ll[0] = DSV_SAR(spA[0] * 4, ovf_safety); /* LL */
         }
     }
-    cpysub(src, dst, ws, hs, width);
+    if (dst_ll == dst) {
+        cpysub(src, dst, ws, hs, width);
+    }
 }
 
 static int
-is_monotonic(int a, int b, int c, int hqp)
+is_monotonic(int da, int dc, int hqp)
 {
-    int da, dc;
-    da = b - a;
-    dc = c - b;
     return da != 0 && dc != 0 && /* ensure gradient exists (not partially or totally flat) */
            (DSV_SIGNOF(da) == DSV_SIGNOF(dc)) && /* ensure gradient is monotonous */
            abs(da) < hqp && abs(dc) < hqp; /* ensure start and end values in gradient are not wildly different (for better edge preservation) */
@@ -608,16 +692,16 @@ inv(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl, int hqpLH, int h
             if (inX) {
                 lp = ll[-1] * (1 << ovf_safety); /* prev */
                 ln = ll[ 1] * (1 << ovf_safety); /* next */
-                if (is_monotonic(lp, LL, ln, mhqpLH)) {
-                    nudge = round8(lp - ln) - LH;
+                if (is_monotonic(LL - lp, ln - LL, mhqpLH)) {
+                    nudge = ((lp - ln) / 8) - LH;
                     LH += CLAMP(nudge, -hqpLH, hqpLH); /* nudge LH to smooth it */
                 }
             }
             if (inY) { /* do the same as above but in the Y direction */
                 lp = ll[-width] * (1 << ovf_safety);
                 ln = ll[ width] * (1 << ovf_safety);
-                if (is_monotonic(lp, LL, ln, mhqpHL)) {
-                    nudge = round8(lp - ln) - HL;
+                if (is_monotonic(LL - lp, ln - LL, mhqpHL)) {
+                    nudge = ((lp - ln) / 8) - HL;
                     HL += CLAMP(nudge, -hqpHL, hqpHL); /* nudge HL to smooth it */
                 }
             }
@@ -679,15 +763,20 @@ p2sbc(DSV_COEFS *dc, DSV_PLANE *p)
 {
     int x, y;
     DSV_SBC *d;
+    int dimw, dimh, stride;
+
+    dimw = MIN(dc->width, p->w);
+    dimh = MIN(dc->height, p->h);
 
     d = dc->data;
-    for (y = 0; y < dc->height; y++) {
+    stride = dc->width;
+    for (y = 0; y < dimh; y++) {
         uint8_t *line = DSV_GET_LINE(p, y);
-        for (x = 0; x < dc->width; x++) {
+        for (x = 0; x < dimw; x++) {
             /* subtract 128 to center plane around zero */
             d[x] = line[x] - 128;
         }
-        d += dc->width;
+        d += stride;
     }
 }
 
@@ -697,15 +786,20 @@ sbc2p(DSV_PLANE *p, DSV_COEFS *dc)
 {
     int x, y;
     DSV_SBC *d, v;
+    int dimw, dimh, stride;
+
+    dimw = MIN(dc->width, p->w);
+    dimh = MIN(dc->height, p->h);
 
     d = dc->data;
-    for (y = 0; y < p->h; y++) {
+    stride = dc->width;
+    for (y = 0; y < dimh; y++) {
         uint8_t *line = DSV_GET_LINE(p, y);
-        for (x = 0; x < p->w; x++) {
+        for (x = 0; x < dimw; x++) {
             v = (d[x] + 128);
             line[x] = CLAMP(v, 0, 255);
         }
-        d += dc->width;
+        d += stride;
     }
 }
 
@@ -731,7 +825,24 @@ dsv_fwd_sbt(DSV_PLANE *src, DSV_COEFS *dst, int q, DSV_FMETA *fm)
 
     w = dst->width;
     h = dst->height;
+    if (fm->isP && !fm->params->lossless) {
+        /* fastpath for lossy inter frames */
+        DSV_COEFS tmp;
+        tmp.data = fm->transform_buf + w;
+        tmp.width = w;
+        tmp.height = h;
+        /* copy src plane into the tmp buf */
+        p2sbc(&tmp, src);
 
+        lvls = nlevels(w, h);
+        for (l = 1; l <= lvls; l++) {
+            ovf_safety = OVF_SAFETY_CONDITION;
+            fwd(tmp.data, tmp.data, dst->data, w, h, l, ovf_safety);
+        }
+        /* copy LL over */
+        dst->data[0] = tmp.data[0];
+        return;
+    }
     p2sbc(dst, src);
 
     lvls = nlevels(w, h);
@@ -746,22 +857,22 @@ dsv_fwd_sbt(DSV_PLANE *src, DSV_COEFS *dst, int q, DSV_FMETA *fm)
         ovf_safety = OVF_SAFETY_CONDITION;
         if (fm->params->lossless) {
             if (l >= 1 && l <= (lvls - 2)) {
-                fwd_2d(temp_buf_line, dst->data, sw, sh, w, dwt_forward, 1, 1);
+                FWD_FILTER_LVL(dst->data, temp_buf_line, temp_buf_pad, sw, sh, w, 1, 1);
             } else {
-                fwd(dst->data, temp_buf_pad, w, h, l, ovf_safety);
+                fwd(dst->data, temp_buf_pad, temp_buf_pad, w, h, l, ovf_safety);
             }
             continue;
         }
         if (LLI_CONDITION) {
-            fwd_2d(temp_buf_line, dst->data, sw, sh, w, dwt_forward, 2, 2);
+            FWD_FILTER_LVL(dst->data, temp_buf_line, temp_buf_pad, sw, sh, w, 2, 2);
         } else if (CC_CONDITION) {
-            fwd_2d(temp_buf_line, dst->data, sw, sh, w, dwt_forward, 2, 1);
+            FWD_FILTER_LVL(dst->data, temp_buf_line, temp_buf_pad, sw, sh, w, 2, 1);
         } else if (L2A_CONDITION) {
             fwd_L2a_2d(temp_buf_pad, dst->data, w, h, l, fm);
         } else if (L1_CONDITION) {
             fwd_L1a_2d(temp_buf_pad, dst->data, w, h, l, q);
         } else {
-            fwd(dst->data, temp_buf_pad, w, h, l, ovf_safety);
+            fwd(dst->data, temp_buf_pad, temp_buf_pad, w, h, l, ovf_safety);
         }
     }
 }
@@ -796,20 +907,28 @@ dsv_inv_sbt(DSV_PLANE *dst, DSV_COEFS *src, int q, DSV_FMETA *fm)
 
         if (fm->params->lossless) {
             if (l >= 1 && l <= (lvls - 2)) {
-                inv_2d(temp_buf_line, src->data, sw, sh, w, dwt_inverse, 1, 1);
+                INV_FILTER_LVL(src->data, temp_buf_line, temp_buf_pad, sw, sh, w, 1, 1, 0);
             } else {
                 inv(src->data, temp_buf_pad, w, h, l, 0, 0, ovf_safety);
             }
             continue;
         }
         if (LLI_CONDITION) {
-            inv_2d(temp_buf_line, src->data, sw, sh, w, dwt_inverse, 2, 2);
+            if (l == 3) {
+                INV_FILTER_LVL(src->data, temp_buf_line, temp_buf_pad, sw, sh, w, 2, 2, 1);
+            } else {
+                INV_FILTER_LVL(src->data, temp_buf_line, temp_buf_pad, sw, sh, w, 2, 2, 0);
+            }
         } else if (CC_CONDITION) {
-            inv_2d(temp_buf_line, src->data, sw, sh, w, dwt_inverse, 2, 1);
+            if (l > 1) {
+                INV_FILTER_LVL(src->data, temp_buf_line, temp_buf_pad, sw, sh, w, 2, 1, 1);
+            } else {
+                INV_FILTER_LVL(src->data, temp_buf_line, temp_buf_pad, sw, sh, w, 2, 1, 0);
+            }
         } else if (L2A_CONDITION) {
             inv_L2a_2d(temp_buf_pad, src->data, w, h, l, fm);
         } else if (L1_CONDITION) {
-            inv_2d(temp_buf_line, src->data, sw, sh, w, dwt_inverse, 2, 4);
+            INV_FILTER_LVL(src->data, temp_buf_line, temp_buf_pad, sw, sh, w, 2, 4, 0);
         } else {
             inv(src->data, temp_buf_pad, w, h, l, hqpLH, hqpHL, ovf_safety);
         }

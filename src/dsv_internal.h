@@ -33,9 +33,17 @@ extern "C" {
 #define DSV_SUB_MV_Y 2 /* motion vector y coordinates */
 #define DSV_SUB_SBIM 3 /* sub block intra masks */
 #define DSV_SUB_EPRM 4 /* expanded prediction range mode */
-#define DSV_SUB_NSUB 5
+#define DSV_SUB_VF_X 5 /* adv motion vector coding x flags */
+#define DSV_SUB_VF_Y 6 /* adv motion vector coding y flags */
+#define DSV_SUB_NSUB 7
 
 #define DSV_FRAME_BORDER DSV_MAX_BLOCK_SIZE
+
+#define DSV_SUBBAND_LL       0
+#define DSV_SUBBAND_LH       1
+#define DSV_SUBBAND_HL       2
+#define DSV_SUBBAND_HH       3
+#define DSV_SUBBAND_MAX      4 /* 0 = LL, 1 = LH, 2 = HL, 3 = HH */
 
 typedef struct {
     DSV_PARAMS *params;
@@ -43,9 +51,10 @@ typedef struct {
     DSV_SBC *transform_buf; /* to store subband coefficients temporarily */
     uint8_t *blockdata; /* block bitmasks for adaptive things */
     uint8_t *sb_facs; /* subblock factors for AQ */
+    int psyfac[DSV_SUBBAND_MAX]; /* cached psychovisual scaling factor for all subband orientations */
+    DSV_FNUM fnum;
     uint8_t cur_plane;
     uint8_t isP; /* is P frame */
-    DSV_FNUM fnum;
 } DSV_FMETA; /* frame metadata */
 
 typedef struct {
@@ -120,7 +129,9 @@ extern int dsv_decode_plane(DSV_BS *bs, DSV_COEFS *dst, int q, DSV_FMETA *fm);
 extern int dsv_lb2(unsigned n);
 extern int dsv_flb2(unsigned n);
 
-extern int dsv_mv_cost(DSV_MV *vecs, DSV_PARAMS *p, int i, int j, int mx, int my, int q, int sqr);
+extern void dsv_get_refmv_coords(DSV_PARAMS *refp, DSV_PARAMS *curp, int x, int y, int *refx, int *refy);
+extern DSV_MV *dsv_get_refmv(DSV_MV *ref_mvf, DSV_PARAMS *refp, DSV_PARAMS *curp, int x, int y);
+extern int dsv_mv_cost(DSV_MV *vecs, DSV_PARAMS *p, int i, int j, int mx, int my, int q);
 extern void dsv_movec_pred(DSV_MV *vecs, DSV_PARAMS *p, int x, int y, int *px, int *py);
 extern void dsv_neighbordif2(DSV_MV *vecs, DSV_PARAMS *p, int x, int y, int *dx, int *dy);
 extern int dsv_neighbordif(DSV_MV *vecs, DSV_PARAMS *p, int x, int y);
@@ -146,11 +157,10 @@ extern DSV_MV *dsv_intra_analysis(DSV_FRAME *src, DSV_PARAMS *params, uint8_t *s
 #define DSV_MINQP    3
 #define DSV_MINQUANT (1 << DSV_MINQP)  /* C.2 MINQUANT */
 
-extern void dsv_sub_pred(DSV_MV *mv, DSV_PARAMS *p, DSV_FRAME *pred, DSV_FRAME *resd, DSV_FRAME *ref);
+extern void dsv_sub_pred(DSV_MV *mv, DSV_PARAMS *p, int q, DSV_FRAME *pred, DSV_FRAME *resd, DSV_FRAME *ref);
 extern void dsv_add_pred(DSV_MV *mv, DSV_FMETA *fm, int q, DSV_FRAME *resd, DSV_FRAME *out, DSV_FRAME *ref, int do_filter);
 extern void dsv_add_res(DSV_MV *mv, DSV_FMETA *fm, int q, DSV_FRAME *resd, DSV_FRAME *pred, int do_filter);
-extern void dsv_intra_filter(int q, DSV_PARAMS *p, DSV_FMETA *fm, int c, DSV_PLANE *dp, int do_filter);
-extern void dsv_post_process(DSV_PLANE *dp);
+extern void dsv_intra_filter(int q, DSV_PARAMS *p, DSV_FMETA *fm, DSV_PLANE *dp, int do_filter);
 
 #ifdef __cplusplus
 }

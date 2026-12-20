@@ -18,6 +18,10 @@
 
 #define RC_QUAL_PCT(pct) ((pct) * DSV_RC_QUAL_SCALE)
 
+#define FORCED_INTRA_NORMAL    1
+#define FORCED_INTRA_IMPORTANT 2
+#define FORCED_INTRA_TRIVIAL   3
+
 #define SQR(x) ((x) * (x))
 
 #define FREE_AND_NULL(ptr) \
@@ -70,6 +74,33 @@ encdat_unref(DSV_ENCODER *enc, DSV_ENCDATA *d)
     FREE_AND_NULL(d->final_mvs);
 
     dsv_free(d);
+}
+
+static unsigned
+iisqrt(unsigned n)
+{
+    unsigned pos, res, rem;
+
+    if (n == 0) {
+        return 0;
+    }
+    res = 0;
+    pos = 1 << 30;
+    rem = n;
+
+    while (pos > rem) {
+        pos >>= 2;
+    }
+    while (pos) {
+        unsigned dif = res + pos;
+        res >>= 1;
+        if (rem >= dif) {
+            rem -= dif;
+            res += pos;
+        }
+        pos >>= 2;
+    }
+    return res;
 }
 
 static int
@@ -126,6 +157,77 @@ frame_luma_avg(DSV_FRAME *dst)
     return avg / d->h;
 }
 
+static unsigned
+frame_weighted_MAE(DSV_FRAME *a, DSV_FRAME *b)
+{
+    int i, j, c;
+    unsigned avgs[3] = { 0, 0, 0 };
+
+    for (c = 0; c < 3; c++) {
+        DSV_PLANE *ap = a->planes + c;
+        DSV_PLANE *bp = b->planes + c;
+
+        for (j = 0; j < ap->h; j++) {
+            uint8_t *aptr, *bptr;
+            unsigned rav = 0;
+
+            aptr = DSV_GET_LINE(ap, j);
+            bptr = DSV_GET_LINE(bp, j);
+
+            for (i = 0; i < ap->w; i++) {
+                rav += abs(aptr[i] - bptr[i]);
+            }
+            avgs[c] += rav / ap->w;
+        }
+        avgs[c] /= ap->h;
+    }
+    return (avgs[0] + ((avgs[1] + avgs[2]) / 4));
+}
+
+static unsigned
+frame_weighted_energy(DSV_FRAME *src)
+{
+    int i, j, c;
+    unsigned avgs[3] = { 0, 0, 0 };
+    for (c = 0; c < 3; c++) {
+        DSV_PLANE *s = src->planes + c;
+
+        int w2 = s->w >> 1;
+        int h2 = s->h >> 1;
+
+        /* intentionally skipping last row/col if odd dimensions for simplicity */
+        for (j = 0; j < h2; j++) {
+            uint8_t *s0 = DSV_GET_LINE(s, j << 1);
+            uint8_t *s1 = DSV_GET_LINE(s, (j << 1) + 1);
+            unsigned rav = 0;
+            for (i = 0; i < w2; i++) {
+                int a1, a2, a3, a4;
+                int tex, se, av;
+                int ht, vt, diag;
+                a1 = s0[0];
+                a2 = s0[1];
+                a3 = s1[0];
+                a4 = s1[1];
+                av = DSV_UAVG4(a1, a2, a3, a4);
+                se = DSV_UAVG4(SQR(a1 - av), SQR(a2 - av), SQR(a3 - av), SQR(a4 - av));
+                ht = a4 - a1;
+                vt = a2 - a3;
+                diag = (a1 + a4) - (a2 + a3);
+                /* texture is given a bit more weight */
+                tex = (((SQR(ht) + SQR(vt)) << 2) + SQR(diag)) >> 2;
+                rav += se;
+                rav += tex;
+
+                s0 += 2;
+                s1 += 2;
+            }
+            avgs[c] += rav / s->w;
+        }
+        avgs[c] /= s->h;
+    }
+    return (avgs[0] + ((avgs[1] + avgs[2]) / 4));
+}
+
 static int
 avg_motion(DSV_ENCODER *enc, DSV_MV *vecs, DSV_PARAMS *p)
 {
@@ -162,15 +264,20 @@ avg_motion(DSV_ENCODER *enc, DSV_MV *vecs, DSV_PARAMS *p)
     avgx = (abs(avgx) + abs(avgy)) / (nblk * 2);
     avgx = MAX(avgx, 1);
     enc->curr_avgmot = avgx;
-    enc->motion_static = stat * 100 / nblk;
+    stat = stat * 100 / nblk;
     chaos = chaos * 100 / nblk;
     if (enc->prev_chaos < 0) {
-        enc->motion_chaos = chaos;
-        enc->prev_chaos = 0;
+        enc->prev_chaos = chaos;
     } else {
         enc->prev_chaos = (enc->prev_chaos + enc->motion_chaos) / 2;
-        enc->motion_chaos = chaos;
     }
+    if (enc->prev_static < 0) {
+        enc->prev_static = stat;
+    } else {
+        enc->prev_static = (enc->prev_static + enc->motion_static) / 2;
+    }
+    enc->motion_chaos = chaos;
+    enc->motion_static = stat;
     return avgx;
 }
 
@@ -186,7 +293,7 @@ scene_complexity(DSV_ENCODER *enc, DSV_MV *vecs, DSV_PARAMS *p)
     if (enc->rc_mode == DSV_RATE_CONTROL_ABR) {
 #define PENALIZE_COST 1
 #if PENALIZE_COST
-        maxpot = dsv_mv_cost(vecs, p, 0, 0, 64, 64, enc->prev_quant, 0);
+        maxpot = dsv_mv_cost(vecs, p, 0, 0, 64, 64, enc->prev_quant);
 #else
         maxpot = 64 + 64;
 #endif
@@ -199,7 +306,7 @@ scene_complexity(DSV_ENCODER *enc, DSV_MV *vecs, DSV_PARAMS *p)
 
                 if (!DSV_MV_IS_SKIP(mv)) {
 #if PENALIZE_COST
-                    complexity += dsv_mv_cost(vecs, p, i, j, mv->u.mv.x, mv->u.mv.y, enc->prev_quant, 0);
+                    complexity += dsv_mv_cost(vecs, p, i, j, mv->u.mv.x, mv->u.mv.y, enc->prev_quant);
 #else
                     complexity += abs(DSV_SAR(mv->u.mv.x, 2));
                     complexity += abs(DSV_SAR(mv->u.mv.y, 2));
@@ -226,7 +333,7 @@ scene_complexity(DSV_ENCODER *enc, DSV_MV *vecs, DSV_PARAMS *p)
                 if (DSV_MV_IS_SKIP(mv)) {
                     complexity -= 100;
                 } else {
-                    complexity += dsv_mv_cost(vecs, p, i, j, mv->u.mv.x, mv->u.mv.y, enc->prev_quant, 0);
+                    complexity += dsv_mv_cost(vecs, p, i, j, mv->u.mv.x, mv->u.mv.y, enc->prev_quant);
                     complexity += (int) mv->err[0] - (int) enc->mes.avg_err;
                 }
 
@@ -249,31 +356,107 @@ scene_complexity(DSV_ENCODER *enc, DSV_MV *vecs, DSV_PARAMS *p)
     return complexity * 100 / maxpot;
 }
 
-static unsigned
-iisqrt(unsigned n)
+static int
+active(DSV_MV *v)
 {
-    unsigned pos, res, rem;
+    int x, y;
+    int min_motion = 0;
 
-    if (n == 0) {
-        return 0;
+    x = v->u.mv.x;
+    y = v->u.mv.y;
+    if (DSV_MV_IS_SKIP(v)) {
+        return 1;
     }
-    res = 0;
-    pos = 1 << 30;
-    rem = n;
+    return SQR(x) + SQR(y) >= SQR(min_motion);
+}
 
-    while (pos > rem) {
-        pos >>= 2;
+static int
+similar(DSV_MV *a, DSV_MV *b)
+{
+    int dx, dy;
+    int tolerance = 8;
+
+    dx = a->u.mv.x - b->u.mv.x;
+    dy = a->u.mv.y - b->u.mv.y;
+    if (DSV_MV_IS_SKIP(a) || DSV_MV_IS_SKIP(b)) {
+        return 1;
     }
-    while (pos) {
-        unsigned dif = res + pos;
-        res >>= 1;
-        if (rem >= dif) {
-            rem -= dif;
-            res += pos;
+    return SQR(dx) + SQR(dy) <= SQR(tolerance);
+}
+
+/* floodfill/breadth-first-search method to find largest coherent motion area */
+static unsigned
+mv_field_trackability(DSV_MV *mv, int width, int height, int *trackable_var)
+{
+    unsigned largest_region = 0;
+    unsigned largest_region_var = 0;
+    unsigned start, num_vecs;
+    unsigned char *visited;
+    unsigned *queue;
+    int ox[4] = { -1, 1,  0, 0 };
+    int oy[4] = {  0, 0, -1, 1 };
+
+    *trackable_var = 0;
+
+    num_vecs = width * height;
+
+    visited = dsv_alloc(num_vecs * sizeof(*visited));
+    queue = dsv_alloc(num_vecs * sizeof(*queue));
+
+    for (start = 0; start < num_vecs; start++) {
+        unsigned head = 0;
+        unsigned tail = 0;
+        unsigned var_total = 0;
+        unsigned var_n = 0;
+
+        if (visited[start] || !active(&mv[start])) {
+            continue;
         }
-        pos >>= 2;
+
+        queue[tail++] = start;
+        visited[start] = 1;
+
+        while (head < tail) {
+            unsigned i = queue[head++];
+            int x, y, d;
+
+            var_total += mv[i].err[1];
+            var_n++;
+            x = i % (unsigned) width;
+            y = i / (unsigned) width;
+            /* check directions */
+            for (d = 0; d < 4; d++) {
+                int nx = x + ox[d];
+                int ny = y + oy[d];
+                int idx;
+
+                if (nx < 0 || nx >= width ||
+                    ny < 0 || ny >= height) {
+                    continue;
+                }
+                idx = nx + ny * width;
+
+                if (!visited[idx] &&
+                    active(&mv[idx]) &&
+                    similar(&mv[i], &mv[idx])) {
+                    visited[idx] = 1;
+                    queue[tail++] = idx;
+                }
+            }
+        }
+
+        if (largest_region < tail) {
+            largest_region = tail;
+            largest_region_var = var_total / MAX(1, var_n);
+        }
     }
-    return res;
+
+    dsv_free(visited);
+    dsv_free(queue);
+
+    *trackable_var = largest_region_var;
+
+    return largest_region * 100 / num_vecs;
 }
 
 static void
@@ -298,102 +481,91 @@ quality2quant(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_FNUM prev_I, int forced_intr
 
     if (enc->rc_mode == DSV_RATE_CONTROL_CRF) {
         int minq, maxq;
-        int plex, moving_targ, clamped_avg;
-        int irp, anchor;
+        int plex;
+        int anchor;
         int fps, gop;
         DSV_META *vfmt = d->params.vidmeta;
-        int bound = RC_QUAL_PCT(25);
-        int stat100, chaos100, scb100, sqs100, sqc100;
+        int stat100, scb100, sqs100;
 
         minq = !is_intra ? enc->min_quality : enc->min_I_frame_quality;
-        maxq = enc->max_quality;
+        maxq = !is_intra ? enc->max_quality : enc->max_I_frame_quality;
         anchor = CLAMP(enc->quality, minq, maxq);
         fps = (vfmt->fps_num << 5) / vfmt->fps_den;
         /* see how close we are to the previous I frame relative to the gop length */
         gop = CLAMP(enc->gop, 1, (10 * fps >> 5));
 
-        stat100 = CLAMP(enc->motion_static, 0, 100);
-        chaos100 = CLAMP(enc->motion_chaos, 0, 100);
+        stat100 = CLAMP((enc->motion_static + enc->prev_static) / 2, 0, 100);
         scb100 = CLAMP(enc->mes.scene_change_blocks, 0, 100);
         sqs100 = SQR(stat100) * SQR(100 - scb100) / (SQR(100) * 100);
-        DSV_DEBUG(("scb= %d, sqs= %d",scb100, sqs100));
-        sqc100 = SQR(chaos100) / 100;
+        DSV_DEBUG(("scb= %d, sqs= %d", scb100, sqs100));
+
         if (is_intra) {
-            if (forced_intra) {
-                plex = enc->prev_I_frame_quality;
+            if (d->fnum == 0) {
+                plex = 0;
             } else {
-                plex = (3 * sqs100 + enc->curr_settled) - enc->motion_chaos;
+                plex = ((enc->curr_trackability + enc->curr_settled) - enc->quality);
             }
             /* scale by gop to fps ratio */
             plex = (plex * gop * vfmt->fps_den) / MAX(1, (32 * vfmt->fps_num));
-            DSV_DEBUG(("---Iplex=%d, sqs100=%d, st=%d, cursett=%d, chaos=%d", plex, sqs100, enc->motion_static, enc->curr_settled, enc->motion_chaos));
+            DSV_DEBUG(("---Iplex=%d, mvplex=%d, sqs100=%d, track=%d, cursett=%d, chaos=%d", plex, enc->curr_complexity, sqs100, enc->curr_trackability, enc->curr_settled, enc->motion_chaos));
         } else {
-            int ifA, ifB, ifC;
-            int del, ixf, gfac, num, den;
+            int num, den;
+            int trackability, qualspan;
             DSV_PARAMS *p = &d->params;
+            int active_var = 0;
+            int sqrstat;
+            trackability = mv_field_trackability(d->final_mvs, d->params.nblocks_h, d->params.nblocks_v, &active_var);
+            trackability = SQR(trackability) / 100;
+            qualspan = MAX(1, (maxq - minq));
+            trackability = (trackability * (maxq - anchor)) / qualspan;
+            enc->curr_trackability = (enc->curr_trackability * 7 + trackability) / 8;
+            enc->curr_active_var = active_var;
+            trackability = enc->curr_trackability;
 
-            gfac = (gop * vfmt->fps_den << 5) / MAX(1, vfmt->fps_num);
-            gfac = CLAMP(gfac, (1 << 5) / 4, (1 << 5) * 3 / 2);
-
-            ifA = enc->mes.var_err * (SQR(stat100) / 10);
-            ifB = MIN(10000, enc->mes.tot_ivar + enc->mes.tot_var);
-            ifC = MIN(10000, enc->curr_settlederr * 2);
-
-#define SQFNC(x) (CLAMP(16 - abs(MAX(16, x)-16), 2, 16)/2)
-            del = (50 - (enc->mes.avg_err + enc->curr_avgmot));
-            del = MAX(del, 20);
-            ixf = (ifA + ifB + ifC);
-            if (sqs100 > del && sqs100 > 2 * sqc100) {
-                ixf *= MAX((sqs100 - del) / 8, 1);
-            } else if (3 * sqc100 > del) {
-                ixf *= MAX((3 * sqc100 - del) / enc->curr_avgmot, 1);
+            num = MAX(1, enc->mes.var_err) * MAX(1, trackability) * MAX(1, enc->curr_settlederr);
+            num += (enc->mes.tot_ivar + enc->mes.tot_var);
+            if (p->blk_w == DSV_MAX_BLOCK_SIZE) {
+                num *= 2;
             }
-            num = SQFNC(enc->curr_avgmot) * ixf;
-            den = (p->nblocks_h * p->nblocks_v);
-            plex = iisqrt(num / (3 * den));
-            plex = plex * gfac >> 5;
-
-            DSV_DEBUG(("avg_err=%d, var_err=%d, avg_mot=%d", enc->mes.avg_err, enc->mes.var_err, enc->curr_avgmot));
-            DSV_DEBUG(("plex=%d, num=%d, den=%d, gfac=%d, s/c[%d,%d], pc[%d] scb=%d, cplx=%d, settled=%d/err=%d",
-                    plex, num, den, gfac,
+            if (p->blk_h == DSV_MAX_BLOCK_SIZE) {
+                num *= 2;
+            }
+            num = num * sqs100 / 25;
+            den = MAX(1, enc->mes.avg_err) * MAX(1, enc->mes.tot_active_var / 2);
+            den = MAX(den, 1);
+            DSV_ASSERT(num >= 0 && den > 0);
+            plex = (num / den);
+            sqrstat = SQR(stat100) / 100;
+            sqrstat = MAX(0, sqrstat - 90);
+            plex = iisqrt(plex * ((dsv_flb2(1 + active_var / 2) >> 4))) + (sqrstat * 10);
+            DSV_DEBUG(("avg_err=%d, var_err=%d, avg_mot=%d",
+                    enc->mes.avg_err, enc->mes.var_err, enc->curr_avgmot));
+            DSV_DEBUG(("plex=%d, n/d=%d/%d, s/c[%d,%d], pc[%d] scb=%d, cplx=%d, track=%d, actvar=%d, settled=%d/err=%d",
+                    plex, num, den,
                     enc->motion_static, enc->motion_chaos, enc->prev_chaos,
                     enc->mes.scene_change_blocks, enc->curr_complexity,
+                    trackability, active_var,
                     enc->curr_settled, enc->curr_settlederr));
         }
 
-        clamped_avg = MAX(enc->rf_avg, anchor);
-
-        irp = sqs100 * 4 / 5;
-        moving_targ = ((100 - irp) * anchor + irp * clamped_avg + 50) / 100;
-
-        moving_targ = CLAMP(moving_targ, enc->quality - bound, enc->quality + bound);
         if (enc->do_dark_boost) {
-            int la = frame_luma_avg(d->pyramid[enc->pyramid_levels - 1]);
-            DSV_DEBUG(("FRAME AVG %d", la));
-            if (la < 80 && (moving_targ < (enc->quality + bound))) {
-                int step = SQR(80 - la) * 256 / (SQR(anchor) + 1);
-                step = MIN(step, enc->quality + bound / 2 - moving_targ);
-                step = MAX(0, step);
-                plex += step;
-                DSV_DEBUG(("LAVG %d, step: %d, anch: %d", la, step, anchor));
-            }
             if (!is_intra) {
+                int la = frame_luma_avg(d->pyramid[enc->pyramid_levels - 1]);
                 int ld = abs(enc->prev_la - (int) la);
-                DSV_DEBUG(("DF AVG %d, pc: %d, cc: %d",ld, enc->prev_chaos, enc->motion_chaos));
+                DSV_DEBUG(("FRAME AVG %d, delta: %d, pc: %d, cc: %d", la, ld, enc->prev_chaos, enc->motion_chaos));
                 if (ld && ld <= 2 && enc->prev_chaos < 32 && enc->motion_chaos < 48) {
-                    int adj = (SQR(stat100) * enc->curr_settled * ld / (128 * 128));
+                    int adj = (SQR(stat100) * enc->curr_settled * ld / SQR(128));
                     DSV_DEBUG(("ADJUSTING BY %d",adj));
                     plex += adj;
                 }
+                enc->prev_la = la;
             }
-            enc->prev_la = la;
         }
 
-        q = moving_targ + plex;
+        q = anchor + plex;
 
         DSV_INFO(("   STATIC/CHAOS: [%d/%d]", enc->motion_static, enc->motion_chaos));
-        DSV_INFO(("   ANCHOR: %d    RF_AVG: %d", anchor, enc->rf_avg));
-        DSV_INFO(("   TARGET: %d    PLEX: %d", moving_targ, plex));
+        DSV_INFO(("   ANCHOR: %d    PLEX: %d    RF_AVG: %d", anchor, plex, enc->rf_avg));
         DSV_INFO(("   FRAME_INTRA: %d", is_intra));
         DSV_INFO(("   PRE-CLAMP Q: %d", q));
         q = CLAMP(q, minq, maxq);
@@ -534,7 +706,6 @@ quality2quant(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_FNUM prev_I, int forced_intr
                 q = CLAMP(q, enc->min_quality, enc->max_quality);
             }
         }
-
     } else {
         /* CQP */
         q = enc->quality;
@@ -598,14 +769,8 @@ mk_pyramid(DSV_ENCODER *enc, DSV_FRAME *frame, DSV_FRAME **pyramid)
                 DSV_ROUND_SHIFT(orig_w, i + 1),
                 DSV_ROUND_SHIFT(orig_h, i + 1),
                 1);
-        if (enc->do_chroma_me) {
-            dsv_ds2x_frame(pyramid[i], prev);
-            dsv_extend_frame(pyramid[i]);
-        } else {
-            /* only do luma plane because motion estimation does not use chroma */
-            dsv_ds2x_frame_luma(pyramid[i], prev);
-            dsv_extend_frame_luma(pyramid[i]);
-        }
+        dsv_ds2x_frame(pyramid[i], prev);
+        dsv_extend_frame(pyramid[i]);
         prev = pyramid[i];
     }
 }
@@ -625,6 +790,7 @@ scene_change_detection(DSV_ENCODER *enc, DSV_ENCDATA *d)
     int errthresh = SQR(d->quant) >> (DSV_MAX_QP_BITS + 2);
     int importance = 0;
     int sc_thresh;
+    int total_settled_err = 0;
 
     enc->curr_settled = 0;
     enc->curr_settlederr = 0;
@@ -661,21 +827,22 @@ scene_change_detection(DSV_ENCODER *enc, DSV_ENCDATA *d)
         }
     }
     divr = MAX(divr, 1) * 8;
-    blks = MAX((dchaos * enc->mes.avg_err) / divr, 1) * MAX(enc->curr_avgmot, scblocks) * MAX(complexity, 1) * MAX(closefac, 1) >> shift;
+    blks = MAX(enc->curr_avgmot, scblocks) * MAX(complexity, 1) * MAX(closefac, 1);
+    blks = CLAMP(blks, 1, 32768) * CLAMP((dchaos * enc->mes.avg_err) / divr, 1, 32768) >> shift;
     DSV_DEBUG(("frame %d --- MAX((%d + %d) / %d, 1) * MAX(%d, %d) * MAX(%d, 1) * MAX(%d, 1) >> %d",
                d->fnum, dchaos, enc->mes.avg_err, divr,
                enc->curr_avgmot, scblocks, complexity, closefac,
                shift));
-    DSV_DEBUG(("frame %d --- avg_err=%d, avg_mot=%d, "
-            "pchaos=%d%%, chaos=%d%%, complexity=%d, "
-            "raw_scb=%d%%, adj_scb=%d%%",
+    DSV_DEBUG(("frame %d --- err=%d, mot=%d, "
+            "pchaos=%d%%, chaos=%d%%, cplx=%d, "
+            "raw_scb=%d%%, adj_scb=%d%%, ipct=%d%%",
             d->fnum, enc->mes.avg_err, avgmot,
             enc->prev_chaos, chaos, complexity,
-            raw_scb, blks));
+            raw_scb, blks, enc->mes.intra_pct));
     sc_thresh = enc->scene_change_pct * 2;
     sc = (enc->do_scd && (blks > sc_thresh));
-    if (sc) {
-        DSV_INFO(("scene change %d [%d > %d]", closeness, blks, sc_thresh));
+    if (sc || (enc->mes.intra_pct >= enc->intra_pct_thresh)) {
+        DSV_INFO(("scene change %d [%d > %d] || [%d >= %d]", closeness, blks, sc_thresh, enc->mes.intra_pct, enc->intra_pct_thresh));
         importance = 1; /* error is significant enough to warrant a guaranteed scene change */
         goto scene_change_detected;
     }
@@ -685,38 +852,46 @@ scene_change_detection(DSV_ENCODER *enc, DSV_ENCDATA *d)
     for (j = 0; j < p->nblocks_v; j++) {
         for (i = 0; i < p->nblocks_h; i++) {
             DSV_MV *mv;
-            int currsmall;
+            int currsmall, k, l;
             int idx = i + j * p->nblocks_h;
+            int idx_full = (i << enc->curr_h_scale) + (j << enc->curr_v_scale) * p->max_blocks_h;
+            int loss_state = 0;
+            for (l = 0; l < (1 << enc->curr_v_scale); l++) {
+                for (k = 0; k < (1 << enc->curr_h_scale); k++) {
+                    loss_state |= enc->loss_map[idx_full + k + l * p->max_blocks_h];
+                }
+            }
             mv = &d->final_mvs[idx];
-            enc->loss_map[idx] |= (!!DSV_MV_IS_INTRA(mv));
-            enc->loss_map[idx] |= (!!DSV_MV_IS_EPRM(mv));
-            enc->loss_map[idx] |= (mv->err[0] > errthresh);
+            loss_state |= (!!DSV_MV_IS_INTRA(mv));
+            loss_state |= (!!DSV_MV_IS_EPRM(mv));
+            loss_state |= (mv->err[0] > errthresh);
 
             currsmall = (abs(mv->u.mv.x) <= 4 && abs(mv->u.mv.y) <= 4);
             if (!currsmall) {
-                enc->loss_map[idx] &= ~(1 << 1);
+                loss_state &= ~(1 << 1);
             }
             if (d->refdata && d->refdata->final_mvs) {
                 DSV_MV *pmv;
-                int prevbig;
 
-                pmv = &d->refdata->final_mvs[idx];
-
-                prevbig = (abs(pmv->u.mv.x) > 4 || abs(pmv->u.mv.y) > 4);
-                if (prevbig && currsmall) {
-                    enc->loss_map[idx] |= 1 << 1;
+                pmv = dsv_get_refmv(d->refdata->final_mvs, &d->refdata->params, p, i, j);
+                if (pmv) {
+                    int prevbig = (abs(pmv->u.mv.x) > 4 || abs(pmv->u.mv.y) > 4);
+                    if (prevbig && currsmall) {
+                        loss_state |= 1 << 1;
+                    }
                 }
             }
 
-            if (enc->loss_map[idx] & 2) {
+            if (loss_state & 2) {
                 enc->curr_settled++;
                 enc->curr_settlederr += mv->err[0];
-                if (enc->loss_map[idx] & 1) { /* 2x for intra */
+                total_settled_err++;
+                if (loss_state & 1) { /* 2x for intra */
                     enc->curr_settled++;
                 }
             }
 
-            if (enc->loss_map[idx] & 1) {
+            if (loss_state & 1) {
                 if (DSV_MV_IS_SKIP(mv) || mv->u.all == 0) {
                     nlost++;
                     skipn += (DSV_MV_IS_MAINTAIN(mv) ? 2 : 1);
@@ -724,15 +899,22 @@ scene_change_detection(DSV_ENCODER *enc, DSV_ENCDATA *d)
                     nlost++;
                 }
             }
-            nlost += enc->loss_map[idx] & 1;
+            nlost += loss_state & 1;
+            /* update state */
+            for (l = 0; l < (1 << enc->curr_v_scale); l++) {
+                for (k = 0; k < (1 << enc->curr_h_scale); k++) {
+                    enc->loss_map[idx_full + k + l * p->max_blocks_h] |= loss_state;
+                }
+            }
         }
     }
     enc->total_loss += ((enc->mes.tot_ivar + enc->mes.tot_var) / (2 * p->blk_w * p->blk_h));
     enc->curr_settled = (enc->curr_settled * 100) / (p->nblocks_h * p->nblocks_v);
+    enc->curr_settlederr /= MAX(1, total_settled_err);
     nlost = (enc->total_loss * nlost) / (p->nblocks_h * p->nblocks_v);
     skipn = (skipn * 100) / (p->nblocks_h * p->nblocks_v);
     DSV_DEBUG(("total_loss = %d, nlost = %d", enc->total_loss, nlost));
-    if ((nlost > enc->intra_pct_thresh &&
+    if ((nlost > 50 &&
         enc->curr_avgmot < 10 &&
         enc->motion_chaos <= CLAMP((enc->prev_chaos / 2) + skipn, 20, 40))) {
         DSV_INFO(("too much cumulative detail loss, inserting I frame %d%%", nlost));
@@ -745,7 +927,7 @@ scene_change_detected:
     if (!enc->do_scd) {
         goto no_change_detected;
     }
-    detected = 1 + importance; /* say that we detected a scene change */
+    detected = importance ? FORCED_INTRA_IMPORTANT : FORCED_INTRA_NORMAL; /* say that we detected a scene change */
     p->has_ref = 0; /* set to intra (no reference) */
     DSV_INFO(("SETTING FRAME %d to INTRA", d->fnum));
 
@@ -758,43 +940,184 @@ no_change_detected:
 }
 
 static void
+update_block_sizes(DSV_ENCODER *enc, DSV_ENCDATA *d, int blk_w, int blk_h)
+{
+    DSV_PARAMS *p = &d->params;
+
+    p->blk_w = blk_w;
+    p->blk_h = blk_h;
+    p->nblocks_h = DSV_UDIV_ROUND_UP(d->padded_frame->width, p->blk_w);
+    p->nblocks_v = DSV_UDIV_ROUND_UP(d->padded_frame->height, p->blk_h);
+    if (p->blk_w == DSV_MAX_BLOCK_SIZE) {
+        enc->curr_h_scale = 1;
+    } else {
+        enc->curr_h_scale = 0;
+    }
+    if (p->blk_h == DSV_MAX_BLOCK_SIZE) {
+        enc->curr_v_scale = 1;
+    } else {
+        enc->curr_v_scale = 0;
+    }
+    /* per frame data, not accumulated throughout GOP */
+    FREE_AND_NULL(enc->blockdata);
+    FREE_AND_NULL(enc->sb_facs);
+
+    enc->blockdata = dsv_alloc(p->nblocks_h * p->nblocks_v);
+    enc->sb_facs = dsv_alloc((p->nblocks_h * 2) * (p->nblocks_v * 2));
+}
+
+/* returns 1 if the frame is not worth doing ME on (just code as intra) */
+static int
+pick_best_block_dimensions(DSV_ENCODER *enc, DSV_ENCDATA *d,
+        DSV_FRAME **src_pyr, DSV_FRAME **ref_pyr)
+{
+    int lvls = enc->pyramid_levels;
+    int best_w, best_h;
+    unsigned fd3, fd2, fd1, fd0, reslim, npix;
+    int width_too_small, height_too_small;
+    int just_do_intra = 0;
+    int agmx, agmy, gmx, gmy;
+
+    DSV_ASSERT(lvls >= 3);
+    if (enc->block_size_override_x >= 0 || enc->block_size_override_y >= 0) {
+        return 0; /* user explicitly requested a certain size */
+    }
+    width_too_small = d->padded_frame->width < 500;
+    height_too_small = d->padded_frame->height < 500;
+    if (width_too_small && height_too_small) {
+        return 0; /* likely to just make things worse */
+    }
+    gmx = enc->global_motion.u.mv.x;
+    gmy = enc->global_motion.u.mv.y;
+    agmx = abs(gmx);
+    agmy = abs(gmy);
+    npix = d->padded_frame->width * d->padded_frame->height;
+    /* get MAE of src and ref frames at different resolutions to determine how noisy the video is */
+    fd3 = frame_weighted_MAE(src_pyr[3], ref_pyr[3]);
+    reslim = dsv_lb2(npix / 65536);
+    reslim = MAX(reslim, 1);
+    best_w = best_h = DSV_MIN_BLOCK_SIZE;
+    fd2 = fd1 = fd0 = 0;
+    /* progressively avoid doing more work than necessary */
+    if (fd3 <= reslim) {
+        fd2 = frame_weighted_MAE(src_pyr[2], ref_pyr[2]);
+        if (fd2 <= reslim && fd3 <= fd2) {
+            fd1 = frame_weighted_MAE(src_pyr[1], ref_pyr[1]);
+            if ((fd2 <= (fd1 + 1) / 2)) {
+                fd0 = frame_weighted_MAE(src_pyr[0], ref_pyr[0]); /* base level */
+                if (((fd1 <= (fd0 + 1) / 2) && fd0 <= 1) &&
+                    !(fd3 == 0 && fd2 == 0 && fd1 == 0 && fd0 == 1)) {
+                    best_w = best_h = DSV_MAX_BLOCK_SIZE;
+                }
+            }
+        }
+    }
+    if (enc->curr_trackability / MAX(enc->curr_active_var, 1) > 10) {
+        best_w = best_h = DSV_MAX_BLOCK_SIZE;
+    }
+    /* determine block shape by looking at previous global motion */
+    if (best_w == DSV_MAX_BLOCK_SIZE || best_h == DSV_MAX_BLOCK_SIZE) {
+        if (abs(gmx - gmy) >= MIN(agmx, agmy)) { /* if the vectors are not too similar */
+            if (enc->curr_complexity == 0) {
+                best_w = d->params.blk_w;
+                best_h = d->params.blk_h;
+            } else if (enc->curr_complexity < 20) {
+                if (agmx && !agmy) {
+                    best_h = d->params.blk_h;
+                }
+                if (agmy && !agmx) {
+                    best_w = d->params.blk_w;
+                }
+            }
+        }
+    }
+    if (fd3 == 0 && fd2 == 0) {
+        unsigned energy = frame_weighted_energy(src_pyr[0]);
+        just_do_intra = (energy == 0);
+        DSV_DEBUG(("%d %d ---- %d %d %d %d GM[%d, %d] -- energy = %d", best_w, best_h, fd3, fd2, fd1, fd0, gmx, gmy, energy));
+    } else {
+        DSV_DEBUG(("%d %d ---- %d %d %d %d GM[%d, %d]", best_w, best_h, fd3, fd2, fd1, fd0, gmx, gmy));
+    }
+
+    if (!just_do_intra) {
+        update_block_sizes(enc, d, best_w, best_h);
+    } else {
+        DSV_INFO(("trivial frame, intra coding!"));
+    }
+    return just_do_intra;
+}
+
+static int
 motion_est(DSV_ENCODER *enc, DSV_ENCDATA *d)
 {
-    DSV_HME hme;
+    DSV_HME *hme;
     DSV_ENCDATA *ref = d->refdata;
-    int i;
-    DSV_FRAME *pyramid[DSV_MAX_PYRAMID_LEVELS];
+    int i, j, force_intra = 0;
+    DSV_FRAME *rec_pyramid[DSV_MAX_PYRAMID_LEVELS];
+    DSV_FMETA fm;
 
-    memset(&pyramid, 0, sizeof(pyramid));
-    memset(&hme, 0, sizeof(hme));
-    hme.enc = enc;
-    hme.params = &d->params;
-    hme.prev_quant = enc->prev_quant;
-    hme.avg_quant = enc->avg_P_quant;
-    hme.src[0] = d->padded_frame;
+    memset(&rec_pyramid, 0, sizeof(rec_pyramid));
+    hme = dsv_alloc(sizeof(*hme));
+    hme->enc = enc;
+    hme->params = &d->params;
+    hme->prev_quant = enc->prev_quant;
+    hme->avg_quant = enc->avg_P_quant;
+    hme->src[0] = d->padded_frame;
 
-    hme.ref_mvf = ref->final_mvs;
-    hme.ref[0] = ref->recon_frame;
-    hme.ogr[0] = ref->padded_frame;
+    hme->ref_mvf = ref->final_mvs;
+    hme->ref_params = &ref->params;
+    hme->ref[0] = ref->recon_frame;
+    hme->ogr[0] = ref->padded_frame;
     /* set up image pyramids for hierarchical motion estimation */
-    mk_pyramid(enc, ref->recon_frame, pyramid);
+    mk_pyramid(enc, ref->recon_frame, rec_pyramid);
     for (i = 0; i < enc->pyramid_levels; i++) {
-        hme.src[i + 1] = d->pyramid[i]; /* source frame */
-        hme.ref[i + 1] = pyramid[i]; /* reconstructed reference frame (what the decoder sees) */
-        hme.ogr[i + 1] = ref->pyramid[i]; /* source reference frame */
+        hme->src[i + 1] = d->pyramid[i]; /* source frame */
+        hme->ref[i + 1] = rec_pyramid[i]; /* reconstructed reference frame (what the decoder sees) */
+        hme->ogr[i + 1] = ref->pyramid[i]; /* source reference frame */
+    }
+    if (pick_best_block_dimensions(enc, d, hme->src, hme->ref)) {
+        force_intra = FORCED_INTRA_TRIVIAL;
     }
     memset(&enc->mes, 0, sizeof(enc->mes));
-    hme.mes = &enc->mes;
-    dsv_hme(&hme);
-    d->final_mvs = hme.mvf[0]; /* save result of HME */
-    for (i = 1; i < enc->pyramid_levels + 1; i++) {
-        if (hme.mvf[i]) {
-            dsv_free(hme.mvf[i]);
-        }
-        if (pyramid[i - 1]) {
-            dsv_frame_ref_dec(pyramid[i - 1]);
+    hme->mes = &enc->mes;
+    hme->global_motion = &enc->global_motion;
+
+    memset(&fm, 0, sizeof(fm));
+    fm.params = hme->params;
+    fm.isP = 1;
+    fm.psyfac[DSV_SUBBAND_LL] = 0;
+    fm.psyfac[DSV_SUBBAND_LH] = dsv_spatial_psy_factor(fm.params, DSV_SUBBAND_LH);
+    fm.psyfac[DSV_SUBBAND_HL] = dsv_spatial_psy_factor(fm.params, DSV_SUBBAND_HL);
+    fm.psyfac[DSV_SUBBAND_HH] = dsv_spatial_psy_factor(fm.params, DSV_SUBBAND_HH);
+    hme->fm = &fm;
+    /* precompute quants used in rate-distortion optimization */
+    for (j = 0; j < 3; j++) {
+        fm.cur_plane = j;
+        for (i = 0; i < 5; i++) {
+            unsigned lq;
+            if (i >= 4) {
+                lq = dsv_lfquant(&fm, hme->avg_quant);
+            } else {
+                lq = dsv_hfquant(&fm, hme->avg_quant, DSV_SUBBAND_HH, 3 - i);
+            }
+            hme->rdo_iquant[j][i] = (1 << 15) / (lq * 2);
         }
     }
+    fm.cur_plane = 0; /* reset to luma */
+    if (!force_intra) {
+        dsv_hme(hme);
+    }
+    d->final_mvs = hme->mvf[0]; /* save result of HME */
+    for (i = 1; i < enc->pyramid_levels + 1; i++) {
+        if (hme->mvf[i]) {
+            dsv_free(hme->mvf[i]);
+        }
+        if (rec_pyramid[i - 1]) {
+            dsv_frame_ref_dec(rec_pyramid[i - 1]);
+        }
+    }
+    FREE_AND_NULL(hme);
+    return force_intra;
 }
 
 /* B.2.3.4 Motion Data */
@@ -806,16 +1129,25 @@ encode_motion(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BS *bs, int *stats)
     int i, j;
     DSV_BS mbs[DSV_SUB_NSUB];
     DSV_ZBRLE rle, prrle;
+    DSV_ZBRLE mvxrle, mvyrle;
     unsigned upperbound;
     int mesize = 0;
+    int adv_mv_coding = (d->params.reserved & DSV_ADV_MV_CODING_BIT);
+    unsigned vkx = 0, vavgx = 0;
+    unsigned vky = 0, vavgy = 0;
 
     upperbound = (params->nblocks_h * params->nblocks_v * 32);
 
     for (i = 0; i < DSV_SUB_NSUB; i++) {
         bufs[i] = dsv_alloc(upperbound);
-
+    }
+    for (i = 0; i < (adv_mv_coding ? DSV_SUB_NSUB : (DSV_SUB_NSUB - 2)); i++) {
         if (i == DSV_SUB_MODE) {
             dsv_bs_init_rle(&rle, bufs[i]);
+        } else if (adv_mv_coding && i == DSV_SUB_VF_X) {
+            dsv_bs_init_rle(&mvxrle, bufs[i]);
+        } else if (adv_mv_coding && i == DSV_SUB_VF_Y) {
+            dsv_bs_init_rle(&mvyrle, bufs[i]);
         } else if (i == DSV_SUB_EPRM) {
             dsv_bs_init_rle(&prrle, bufs[i]);
         } else {
@@ -863,8 +1195,28 @@ encode_motion(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BS *bs, int *stats)
                     cvx = mv->u.mv.x;
                     cvy = mv->u.mv.y;
                 }
-                dsv_bs_put_seg(mbs + DSV_SUB_MV_X, cvx - x);
-                dsv_bs_put_seg(mbs + DSV_SUB_MV_Y, cvy - y);
+                if (adv_mv_coding) {
+                    int vdx, vdy;
+
+                    vdx = cvx - x;
+                    vdy = cvy - y;
+                    if (vdx) {
+                        dsv_bs_put_rle(&mvxrle, (stats[DSV_MVX_FLAG_STAT] == DSV_ONE_MARKER) ? 1 : 0);
+                        dsv_bs_put_nrice(mbs + DSV_SUB_MV_X, vdx, &vkx, &vavgx);
+                    } else {
+                        dsv_bs_put_rle(&mvxrle, (stats[DSV_MVX_FLAG_STAT] == DSV_ONE_MARKER) ? 0 : 1);
+                    }
+                    if (vdy) {
+                        dsv_bs_put_rle(&mvyrle, (stats[DSV_MVY_FLAG_STAT] == DSV_ONE_MARKER) ? 1 : 0);
+                        dsv_bs_put_nrice(mbs + DSV_SUB_MV_Y, vdy, &vky, &vavgy);
+                    } else {
+                        dsv_bs_put_rle(&mvyrle, (stats[DSV_MVY_FLAG_STAT] == DSV_ONE_MARKER) ? 0 : 1);
+                    }
+                } else {
+                    dsv_bs_put_seg(mbs + DSV_SUB_MV_X, cvx - x);
+                    dsv_bs_put_seg(mbs + DSV_SUB_MV_Y, cvy - y);
+                }
+
                 dsv_bs_put_rle(&rle, (stats[DSV_MODE_STAT] == DSV_ONE_MARKER) ? intra : !intra);
                 dsv_bs_put_rle(&prrle, (stats[DSV_EPRM_STAT] == DSV_ONE_MARKER) ? DSV_MV_IS_EPRM(mv) : !DSV_MV_IS_EPRM(mv));
             } else {
@@ -873,13 +1225,19 @@ encode_motion(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BS *bs, int *stats)
         }
     }
 
-    for (i = 0; i < DSV_SUB_NSUB; i++) {
+    for (i = 0; i < (adv_mv_coding ? DSV_SUB_NSUB : (DSV_SUB_NSUB - 2)); i++) {
         int bytes;
         uint8_t *data;
 
         dsv_bs_align(bs);
         if (i == DSV_SUB_MODE) {
             bytes = dsv_bs_end_rle(&rle, 0);
+            data = bufs[i];
+        } else if (adv_mv_coding && i == DSV_SUB_VF_X) {
+            bytes = dsv_bs_end_rle(&mvxrle, 0);
+            data = bufs[i];
+        } else if (adv_mv_coding && i == DSV_SUB_VF_Y) {
+            bytes = dsv_bs_end_rle(&mvyrle, 0);
             data = bufs[i];
         } else if (i == DSV_SUB_EPRM) {
             bytes = dsv_bs_end_rle(&prrle, 0);
@@ -894,9 +1252,11 @@ encode_motion(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BS *bs, int *stats)
         dsv_bs_align(bs);
         dsv_bs_concat(bs, data, bytes);
         mesize += bytes;
+    }
+    for (i = 0; i < DSV_SUB_NSUB; i++) {
         dsv_free(bufs[i]);
     }
-    DSV_DEBUG(("motion bytes %d", mesize));
+    DSV_DEBUG(("encoded motion vectors (%dx%d) to %d bytes (adv ? %d)", d->params.blk_w, d->params.blk_h, mesize, adv_mv_coding));
 }
 
 /* B.2.3.1 Stability Blocks */
@@ -905,7 +1265,7 @@ encode_stable_blocks(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BS *bs, DSV_MV *intra
 {
     uint8_t *stabbuf;
     DSV_PARAMS *params = &d->params;
-    int i, nblk, avgdiv, bytes;
+    int i, j, nblk, avgdiv, bytes;
     DSV_ZBRLE stabrle;
     unsigned upperbound;
     int fps, dsf; /* downscale factor for stability */
@@ -918,12 +1278,10 @@ encode_stable_blocks(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BS *bs, DSV_MV *intra
 
     if (enc->refresh_ctr >= enc->stable_refresh) {
         enc->refresh_ctr = 0;
-        memset(enc->stability, 0, sizeof(*enc->stability) * nblk);
+        memset(enc->stab_map, 0, sizeof(*enc->stab_map) * params->max_blocks_h * params->max_blocks_v);
     }
-    avgdiv = enc->refresh_ctr;
-    if (avgdiv <= 0) {
-        avgdiv = 1;
-    }
+    avgdiv = MAX(enc->refresh_ctr, 1);
+
     fps = DSV_UDIV_ROUND(params->vidmeta->fps_num, params->vidmeta->fps_den);
     /* low framerate means we see individual frames longer so it's important
      * to increase the downscale factor to increase the threshold
@@ -941,45 +1299,67 @@ encode_stable_blocks(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BS *bs, DSV_MV *intra
     } else {
         dsf = 0;
     }
-    for (i = 0; i < nblk; i++) {
-        int stable = 0;
-        if (d->params.has_ref) {
-            DSV_MV *mv = &d->final_mvs[i];
-            enc->blockdata[i] = 0;
-            if (DSV_MV_IS_SKIP(mv)) {
-                mv->u.all = 0;
-            }
-            if (DSV_MV_IS_INTRA(mv)) {
-                stable = 0;
-                enc->blockdata[i] |= DSV_IS_INTRA;
-            } else {
-                stable = DSV_MV_IS_SKIP(mv);
-                if (!stable) {
-                    enc->stability[i].x += abs(mv->u.mv.x) >> dsf;
-                    enc->stability[i].y += abs(mv->u.mv.y) >> dsf;
-                } else {
+    for (j = 0; j < params->nblocks_v; j++) {
+        for (i = 0; i < params->nblocks_h; i++) {
+            int k, l;
+            int stable = 0;
+            int idx = i + j * params->nblocks_h;
+            int idx_full = (i << enc->curr_h_scale) + (j << enc->curr_v_scale) * params->max_blocks_h;
+
+            if (d->params.has_ref) {
+                int did_change;
+                DSV_MV *mv = &d->final_mvs[idx];
+                enc->blockdata[idx] = 0;
+                if (DSV_MV_IS_SKIP(mv)) {
                     mv->u.all = 0;
                 }
+                if (DSV_MV_IS_INTRA(mv)) {
+                    stable = 0;
+                    enc->blockdata[idx] |= DSV_IS_INTRA;
+                } else {
+                    stable = DSV_MV_IS_SKIP(mv);
+                    if (!stable) {
+                        int avgxy = ((abs(mv->u.mv.x) + abs(mv->u.mv.y) + 1) >> (1 + dsf));
+                        for (l = 0; l < (1 << enc->curr_v_scale); l++) {
+                            for (k = 0; k < (1 << enc->curr_h_scale); k++) {
+                                enc->stab_map[idx_full + k + l * params->max_blocks_h] += avgxy;
+                            }
+                        }
+                    } else {
+                        mv->u.all = 0;
+                    }
+                }
+                stable = !!stable;
+                enc->blockdata[idx] |= stable << DSV_SKIP_BIT;
+                enc->blockdata[idx] |= (!!DSV_MV_IS_SIMCMPLX(mv)) << DSV_SIMCMPLX_BIT;
+                did_change = mv->err[0] | (mv->u.all != 0) | DSV_MV_IS_INTRA(mv);
+                for (l = 0; l < (1 << enc->curr_v_scale); l++) {
+                    for (k = 0; k < (1 << enc->curr_h_scale); k++) {
+                        enc->diff_map[idx_full + k + l * params->max_blocks_h] |= did_change;
+                    }
+                }
+            } else {
+                DSV_MV *mv = &intramv[idx];
+                if (d->fnum > 0 && enc->do_temporal_aq) {
+                    for (l = 0; l < (1 << enc->curr_v_scale); l++) {
+                        for (k = 0; k < (1 << enc->curr_h_scale); k++) {
+                            if ((enc->stab_map[idx_full + k + l * params->max_blocks_h] / avgdiv) == 0) {
+                                stable = 1;
+                                break; /* not a big deal that we don't break out both loops */
+                            }
+                        }
+                    }
+                }
+                stable |= !!DSV_MV_IS_SKIP(mv);
+                enc->blockdata[idx] = stable << DSV_STABLE_BIT;
+                for (l = 0; l < (1 << enc->curr_v_scale); l++) {
+                    for (k = 0; k < (1 << enc->curr_h_scale); k++) {
+                        enc->diff_map[idx_full + k + l * params->max_blocks_h] = 0;
+                    }
+                }
             }
-            stable = !!stable;
-            enc->blockdata[i] |= stable << DSV_SKIP_BIT;
-            enc->blockdata[i] |= (!!DSV_MV_IS_SIMCMPLX(mv)) << DSV_SIMCMPLX_BIT;
-            enc->changemap[i] |= mv->err[0] | (mv->u.all != 0) | DSV_MV_IS_INTRA(mv);
-        } else {
-            DSV_MV *mv = &intramv[i];
-            stable = 0;
-            if (d->fnum > 0 && enc->do_temporal_aq) {
-                int ax, ay;
-
-                ax = enc->stability[i].x / avgdiv;
-                ay = enc->stability[i].y / avgdiv;
-                stable = (ax == 0 && ay == 0);
-            }
-            stable |= !!DSV_MV_IS_SKIP(mv);
-            enc->blockdata[i] = stable << DSV_STABLE_BIT;
-            enc->changemap[i] = 0;
+            dsv_bs_put_rle(&stabrle, (stats[DSV_STABLE_STAT] == DSV_ONE_MARKER) ? (stable & 1) : !(stable & 1));
         }
-        dsv_bs_put_rle(&stabrle, (stats[DSV_STABLE_STAT] == DSV_ONE_MARKER) ? (stable & 1) : !(stable & 1));
     }
     dsv_bs_align(bs);
     bytes = dsv_bs_end_rle(&stabrle, 0);
@@ -1063,7 +1443,7 @@ encode_metadata(DSV_ENCODER *enc, DSV_BUF *buf)
     unsigned next_link;
     DSV_META *meta = &enc->vidmeta;
     unsigned next_start = DSV_PACKET_NEXT_OFFSET;
-    unsigned reserved_bits = 0;
+    unsigned reserved_bits = meta->reserved;
 
     dsv_mk_buf(buf, 64);
 
@@ -1084,9 +1464,6 @@ encode_metadata(DSV_ENCODER *enc, DSV_BUF *buf)
 
     dsv_bs_put_ueg(&bs, DSV_S2U(meta->filter_strength));
 
-    if (meta->colorspace != DSV_COLORSPACE_UNDEF) {
-        reserved_bits |= DSV_META_COLORSPACE_BIT;
-    }
     if (reserved_bits) {
         dsv_bs_put_bit(&bs, 1); /* signal there are more bits */
         dsv_bs_put_bits(&bs, 15, reserved_bits); /* signal that there will be color space info */
@@ -1110,13 +1487,109 @@ encode_metadata(DSV_ENCODER *enc, DSV_BUF *buf)
     buf->len = next_link; /* trim length to actual size */
 }
 
+/* used for entropy decisions */
+static int
+ueg_bits(unsigned v)
+{
+    int n_bits;
+    unsigned x;
+
+    v++;
+    x = v;
+    for (n_bits = -1; x; n_bits++) {
+        x >>= 1;
+    }
+    return n_bits * 2 + 1;
+}
+
+static int
+seg_bits(int v)
+{
+    int len;
+    if (v < 0) {
+        v = -v;
+    }
+    len = ueg_bits(v);
+    if (v) {
+        return len + 1;
+    }
+    return len;
+}
+
 static void
+sim_init_rle(DSV_ZBRLE *rle)
+{
+    memset(rle, 0, sizeof(*rle));
+}
+
+static void
+sim_put_rle(DSV_ZBRLE *rle, int b)
+{
+    if (b) {
+        rle->bs.pos += ueg_bits(rle->nz);
+        rle->nz = 0;
+        return;
+    }
+    rle->nz++;
+}
+
+static int
+sim_end_rle(DSV_ZBRLE *rle)
+{
+    rle->bs.pos += ueg_bits(rle->nz);
+    rle->nz = 0;
+    dsv_bs_align(&rle->bs);
+    return dsv_bs_ptr(&rle->bs);
+}
+
+static unsigned
+local_update_rice_k(unsigned avg)
+{
+    unsigned k = 0;
+    avg >>= 3;
+    while (avg >>= 1) {
+        k++;
+    }
+    return k;
+}
+
+static unsigned
+local_update_rice_state(unsigned ravg, unsigned v)
+{
+    return ravg - (ravg >> 3) + v;
+}
+
+static int
+sim_rice_bits(unsigned v, unsigned *rk, unsigned *avg)
+{
+    unsigned k, q, bits = 0;
+
+    k = (*rk);
+    q = v >> k;
+    bits += q + 1 + k;
+
+    *avg = local_update_rice_state(*avg, v);
+    *rk = local_update_rice_k(*avg);
+    return bits;
+}
+
+static int
+sim_nrice_bits(int v, unsigned *rk, unsigned *avg)
+{
+    return sim_rice_bits(DSV_S2U(v) - 1, rk, avg);
+}
+
+static int
 gather_stats(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_MV *intramv, int *stats)
 {
     DSV_PARAMS *params = &d->params;
-    int i, nblk, avgdiv, temp_rc;
-
-    nblk = params->nblocks_h * params->nblocks_v;
+    DSV_ZBRLE sim_x_rle[2], sim_y_rle[2]; /* try both zero and one marker and see which is better */
+    int i, j, avgdiv, temp_rc;
+    int use_adv_mv_coding = 0;
+    int reg_mv_coding_bits[2] = { 0, 0 };
+    int adv_mv_coding_bits[2] = { 0, 0 };
+    unsigned vkx = 0, vavgx = 0;
+    unsigned vky = 0, vavgy = 0;
 
     temp_rc = enc->refresh_ctr;
     if (enc->refresh_ctr >= enc->stable_refresh) {
@@ -1126,35 +1599,122 @@ gather_stats(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_MV *intramv, int *stats)
     if (avgdiv <= 0) {
         avgdiv = 1;
     }
+    sim_init_rle(&sim_x_rle[DSV_ONE_MARKER]);
+    sim_init_rle(&sim_x_rle[DSV_ZERO_MARKER]);
+    sim_init_rle(&sim_y_rle[DSV_ONE_MARKER]);
+    sim_init_rle(&sim_y_rle[DSV_ZERO_MARKER]);
+    for (j = 0; j < params->nblocks_v; j++) {
+        for (i = 0; i < params->nblocks_h; i++) {
+            int stable = 0;
+            int idx = i + j * params->nblocks_h;
+            int idx_full = (i << enc->curr_h_scale) + (j << enc->curr_v_scale) * params->max_blocks_h;
+            if (d->params.has_ref) {
+                DSV_MV *mv = &d->final_mvs[idx];
+                if (DSV_MV_IS_INTRA(mv)) {
+                    stable = 0;
+                } else {
+                    stable = !!DSV_MV_IS_SKIP(mv);
+                }
+                if (!DSV_MV_IS_SKIP(mv)) {
+                    int cvx, cvy, px, py;
+                    int vdx, vdy;
+                    /* get stats on mode and EPRM bits */
+                    stats[DSV_MODE_STAT] += (!!DSV_MV_IS_INTRA(mv)) ? 1 : -1;
+                    stats[DSV_EPRM_STAT] += (!!DSV_MV_IS_EPRM(mv)) ? 1 : -1;
+                    dsv_movec_pred(d->final_mvs, params, i, j, &px, &py);
+                    if (DSV_MV_IS_INTRA(mv)) {
+                        /* remove sub-pel precision for intra blocks */
+                        px = DSV_SAR_R(px, 2); /* intra vector pred uses rounding */
+                        py = DSV_SAR_R(py, 2);
+                        cvx = DSV_SAR(mv->u.mv.x, 2);
+                        cvy = DSV_SAR(mv->u.mv.y, 2);
+                    } else {
+                        cvx = mv->u.mv.x;
+                        cvy = mv->u.mv.y;
+                    }
 
-    for (i = 0; i < nblk; i++) {
-        int ax, ay, stable = 0;
-        if (d->params.has_ref) {
-            DSV_MV *mv = &d->final_mvs[i];
-            if (DSV_MV_IS_INTRA(mv)) {
-                stable = 0;
+                    vdx = cvx - px;
+                    vdy = cvy - py;
+                    if (vdx) {
+                        sim_put_rle(&sim_x_rle[DSV_ONE_MARKER], 1);
+                        sim_put_rle(&sim_x_rle[DSV_ZERO_MARKER], 0);
+                        adv_mv_coding_bits[0] += sim_nrice_bits(vdx, &vkx, &vavgx);
+                    } else {
+                        sim_put_rle(&sim_x_rle[DSV_ONE_MARKER], 0);
+                        sim_put_rle(&sim_x_rle[DSV_ZERO_MARKER], 1);
+                    }
+                    if (vdy) {
+                        sim_put_rle(&sim_y_rle[DSV_ONE_MARKER], 1);
+                        sim_put_rle(&sim_y_rle[DSV_ZERO_MARKER], 0);
+                        adv_mv_coding_bits[1] += sim_nrice_bits(vdy, &vky, &vavgy);
+                    } else {
+                        sim_put_rle(&sim_y_rle[DSV_ONE_MARKER], 0);
+                        sim_put_rle(&sim_y_rle[DSV_ZERO_MARKER], 1);
+                    }
+                    reg_mv_coding_bits[0] += seg_bits(vdx);
+                    reg_mv_coding_bits[1] += seg_bits(vdy);
+                }
             } else {
-                stable = !!DSV_MV_IS_SKIP(mv);
+                DSV_MV *mv = &intramv[idx];
+                if (d->fnum > 0 && enc->do_temporal_aq) {
+                    int k, l;
+                    for (l = 0; l < (1 << enc->curr_v_scale); l++) {
+                        for (k = 0; k < (1 << enc->curr_h_scale); k++) {
+                            if ((enc->stab_map[idx_full + k + l * params->max_blocks_h] / avgdiv) == 0) {
+                                stable = 1;
+                                break; /* not a big deal that we don't break out both loops */
+                            }
+                        }
+                    }
+                } else {
+                    stable = !!DSV_MV_IS_SKIP(mv);
+                }
+                stats[DSV_MAINTAIN_STAT] += (!!DSV_MV_IS_MAINTAIN(mv)) ? 1 : -1;
+                stats[DSV_RINGING_STAT] += (!!DSV_MV_IS_RINGING(mv)) ? 1 : -1;
             }
-            if (!DSV_MV_IS_SKIP(mv)) {
-                /* get stats on mode and EPRM bits */
-                stats[DSV_MODE_STAT] += (!!DSV_MV_IS_INTRA(mv)) ? 1 : -1;
-                stats[DSV_EPRM_STAT] += (!!DSV_MV_IS_EPRM(mv)) ? 1 : -1;
-            }
-        } else {
-            DSV_MV *mv = &intramv[i];
-            if (d->fnum > 0 && enc->do_temporal_aq) {
-                ax = enc->stability[i].x / avgdiv;
-                ay = enc->stability[i].y / avgdiv;
-                stable = (ax == 0 && ay == 0);
-            } else {
-                stable = !!DSV_MV_IS_SKIP(mv);
-            }
-            stats[DSV_MAINTAIN_STAT] += (!!DSV_MV_IS_MAINTAIN(mv)) ? 1 : -1;
-            stats[DSV_RINGING_STAT] += (!!DSV_MV_IS_RINGING(mv)) ? 1 : -1;
+            stats[DSV_STABLE_STAT] += (stable & 1) ? 1 : -1;
         }
-        stats[DSV_STABLE_STAT] += (stable & 1) ? 1 : -1;
     }
+    if (d->params.has_ref) {
+        int mvx_bytes[2], mvy_bytes[2];
+        int total_reg_bytes, total_adv_bytes;
+        /* byte align and convert to bytes */
+        for (i = 0; i < 2; i++) {
+            reg_mv_coding_bits[i] = ((reg_mv_coding_bits[i] + (unsigned) 7) & (~(unsigned) 7));
+            adv_mv_coding_bits[i] = ((adv_mv_coding_bits[i] + (unsigned) 7) & (~(unsigned) 7));
+            reg_mv_coding_bits[i] /= 8;
+            adv_mv_coding_bits[i] /= 8;
+        }
+        mvx_bytes[DSV_ONE_MARKER] = sim_end_rle(&sim_x_rle[DSV_ONE_MARKER]) + adv_mv_coding_bits[0];
+        mvx_bytes[DSV_ZERO_MARKER] = sim_end_rle(&sim_x_rle[DSV_ZERO_MARKER]) + adv_mv_coding_bits[0];
+        mvy_bytes[DSV_ONE_MARKER] = sim_end_rle(&sim_y_rle[DSV_ONE_MARKER]) + adv_mv_coding_bits[1];
+        mvy_bytes[DSV_ZERO_MARKER] = sim_end_rle(&sim_y_rle[DSV_ZERO_MARKER]) + adv_mv_coding_bits[1];
+
+        /* X + Y mv bytes */
+        total_reg_bytes = reg_mv_coding_bits[0] + reg_mv_coding_bits[1];
+        /* best score for each RLE marker type */
+        total_adv_bytes = MIN(mvx_bytes[DSV_ONE_MARKER], mvx_bytes[DSV_ZERO_MARKER]) +
+                          MIN(mvy_bytes[DSV_ONE_MARKER], mvy_bytes[DSV_ZERO_MARKER]);
+        /* add 2 for potential signaling overhead */
+        use_adv_mv_coding = (total_adv_bytes + 2) < total_reg_bytes;
+        if (use_adv_mv_coding) {
+            int bestx, besty;
+            /* ok now we're definitely going to use adv mode,
+             * now figure out which marker mode was the best
+             */
+            bestx = DSV_ZERO_MARKER;
+            besty = DSV_ZERO_MARKER;
+            if (mvx_bytes[DSV_ONE_MARKER] < mvx_bytes[DSV_ZERO_MARKER]) {
+                bestx = DSV_ONE_MARKER;
+            }
+            if (mvy_bytes[DSV_ONE_MARKER] < mvy_bytes[DSV_ZERO_MARKER]) {
+                besty = DSV_ONE_MARKER;
+            }
+            stats[DSV_MVX_FLAG_STAT] = (bestx == DSV_ZERO_MARKER) ? 1 : -1;
+            stats[DSV_MVY_FLAG_STAT] = (besty == DSV_ZERO_MARKER) ? 1 : -1;
+        }
+    }
+    return use_adv_mv_coding;
 }
 
 static void
@@ -1164,13 +1724,15 @@ encode_picture(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
     unsigned upperbound;
     DSV_FMETA fm;
     DSV_COEFS coefs[3];
-    int i, width, height;
+    int i;
     DSV_MV *intramv = NULL;
     int stats[DSV_MAX_STAT];
+    int adv_mv_coding = 0;
+    int adaptive_obmc = enc->do_adaptive_obmc;
 
-    width = enc->vidmeta.width;
-    height = enc->vidmeta.height;
-    upperbound = width * height;
+    d->params.reserved = 0;
+
+    upperbound = d->padded_frame->width * d->padded_frame->height;
     switch (enc->vidmeta.subsamp) {
         case DSV_SUBSAMP_444:
             upperbound *= 6;
@@ -1204,7 +1766,7 @@ encode_picture(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
 
     memset(stats, DSV_ONE_MARKER, sizeof(stats));
     if (enc->effort >= 7) {
-        gather_stats(enc, d, intramv, stats);
+        adv_mv_coding = gather_stats(enc, d, intramv, stats);
         for (i = 0; i < DSV_MAX_STAT; i++) {
             stats[i] = stats[i] > 0 ? DSV_ZERO_MARKER : DSV_ONE_MARKER;
         }
@@ -1231,15 +1793,30 @@ encode_picture(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
         dsv_bs_put_bit(&bs, enc->do_intra_filter);
     }
     dsv_bs_put_bits(&bs, DSV_MAX_QP_BITS, d->quant);
-    /* currently per-frame reserved bits are unused and undefined */
-    dsv_bs_put_bit(&bs, 0); /* signal no more bits */
-    /* dsv_bs_put_bits(&bs, 15, d->params.reserved); */ /* uncomment when reserved bits need to be encoded */
+
+    if (adv_mv_coding) {
+        d->params.reserved |= DSV_ADV_MV_CODING_BIT;
+    }
+    if (adaptive_obmc) {
+        d->params.reserved |= DSV_ADAPTIVE_OBMC_BIT;
+    }
+    if (d->params.has_ref && d->params.reserved) {
+        dsv_bs_put_bit(&bs, 1); /* signal more bits */
+        dsv_bs_put_bits(&bs, 15, d->params.reserved);
+        /* bits go in order */
+        if (d->params.reserved & DSV_ADV_MV_CODING_BIT) {
+            dsv_bs_put_bit(&bs, stats[DSV_MVX_FLAG_STAT]);
+            dsv_bs_put_bit(&bs, stats[DSV_MVY_FLAG_STAT]);
+        }
+    } else {
+        dsv_bs_put_bit(&bs, 0); /* signal no more bits */
+    }
     dsv_bs_align(&bs);
 
     /* encode AQ metadata */
     encode_stable_blocks(enc, d, &bs, intramv, stats);
     if (d->params.has_ref) {
-        dsv_sub_pred(d->final_mvs, &d->params, d->prediction, d->residual, d->refdata->recon_frame);
+        dsv_sub_pred(d->final_mvs, &d->params, d->quant, d->prediction, d->residual, d->refdata->recon_frame);
         dsv_bs_align(&bs);
         /* encode motion vecs and intra blocks */
         encode_motion(enc, d, &bs, stats);
@@ -1255,6 +1832,11 @@ encode_picture(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
     fm.blockdata = enc->blockdata;
     fm.sb_facs = enc->sb_facs;
     fm.isP = d->params.has_ref;
+    fm.psyfac[DSV_SUBBAND_LL] = 0;
+    fm.psyfac[DSV_SUBBAND_LH] = dsv_spatial_psy_factor(fm.params, DSV_SUBBAND_LH);
+    fm.psyfac[DSV_SUBBAND_HL] = dsv_spatial_psy_factor(fm.params, DSV_SUBBAND_HL);
+    fm.psyfac[DSV_SUBBAND_HH] = dsv_spatial_psy_factor(fm.params, DSV_SUBBAND_HH);
+
     fm.fnum = d->fnum;
     if (fm.isP) {
         fm.mvs = d->final_mvs;
@@ -1262,7 +1844,7 @@ encode_picture(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
         fm.mvs = NULL;
     }
     fm.transform_buf = enc->transform_buf;
-    dsv_mk_coefs(coefs, enc->vidmeta.subsamp, width, height);
+    dsv_mk_coefs(coefs, d->padded_frame->format, d->padded_frame->width, d->padded_frame->height);
 
     /* encode the residual image */
     for (i = 0; i < 3; i++) {
@@ -1270,10 +1852,9 @@ encode_picture(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
         dsv_fwd_sbt(&d->residual->planes[i], &coefs[i], d->quant, &fm);
         dsv_encode_plane(&bs, &coefs[i], d->quant, &fm);
         dsv_inv_sbt(&d->residual->planes[i], &coefs[i], d->quant, &fm);
-
-        if (!fm.isP) {
-            dsv_intra_filter(d->quant, &d->params, &fm, i, &d->residual->planes[i], enc->do_intra_filter);
-        }
+    }
+    if (!fm.isP) {
+        dsv_intra_filter(d->quant, &d->params, &fm, &d->residual->planes[0], enc->do_intra_filter);
     }
     FREE_AND_NULL(coefs[0].data); /* only the first pointer is actual allocated data */
 
@@ -1307,6 +1888,7 @@ encode_one_frame(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
     int forced_intra = 0;
     DSV_FNUM prev_I;
     unsigned xf_buf_sz;
+    int fps;
 
     p = &d->params;
     p->vidmeta = &enc->vidmeta;
@@ -1315,8 +1897,8 @@ encode_one_frame(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
     prev_I = enc->prev_gop;
     p->temporal_mc = DSV_TEMPORAL_MC(d->fnum);
     p->lossless = (enc->quality == DSV_RC_QUAL_MAX);
-    w = p->vidmeta->width;
-    h = p->vidmeta->height;
+    w = d->padded_frame->width;
+    h = d->padded_frame->height;
 
     p->blk_w = size4dim(w);
     p->blk_h = size4dim(h);
@@ -1336,12 +1918,14 @@ encode_one_frame(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
         p->blk_h = 16 << enc->block_size_override_y;
         p->blk_h = CLAMP(p->blk_h, DSV_MIN_BLOCK_SIZE, DSV_MAX_BLOCK_SIZE);
     }
-    p->nblocks_h = DSV_UDIV_ROUND_UP(w, p->blk_w);
-    p->nblocks_v = DSV_UDIV_ROUND_UP(h, p->blk_h);
-    DSV_DEBUG(("block size %dx%d", p->blk_w, p->blk_h));
+
+    update_block_sizes(enc, d, p->blk_w, p->blk_h);
+
+    p->max_blocks_h = DSV_ROUND_POW2(DSV_UDIV_ROUND_UP(w, DSV_MIN_BLOCK_SIZE), 1);
+    p->max_blocks_v = DSV_ROUND_POW2(DSV_UDIV_ROUND_UP(h, DSV_MIN_BLOCK_SIZE), 1);
 
     /* (re)allocate if image is larger than what we currently have allocated */
-    xf_buf_sz = (w + 2) * (h + 2) + MAX(w, h);
+    xf_buf_sz = (DSV_ROUND_POW2(w, 2) + 2) * (DSV_ROUND_POW2(h, 2) + 2) + MAX(DSV_ROUND_POW2(w, 2), DSV_ROUND_POW2(h, 2));
     if (enc->transform_buf_sz < xf_buf_sz) {
         enc->transform_buf_sz = xf_buf_sz;
         FREE_AND_NULL(enc->transform_buf);
@@ -1350,20 +1934,16 @@ encode_one_frame(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
             DSV_ERROR(("out of memory"));
         }
     }
+    fps = (p->vidmeta->fps_num + p->vidmeta->fps_den / 2) / MAX(p->vidmeta->fps_den, 1);
 
-    if (enc->stability == NULL) {
-        enc->stability = dsv_alloc(sizeof(*enc->stability) * p->nblocks_h * p->nblocks_v);
-        enc->blockdata = dsv_alloc(p->nblocks_h * p->nblocks_v);
-        enc->sb_facs = dsv_alloc((p->nblocks_h * 2) * (p->nblocks_v * 2));
-        enc->changemap = dsv_alloc(p->nblocks_h * p->nblocks_v);
-    }
+    DSV_DEBUG(("gop length %d", enc->gop));
 
     if (enc->pyramid_levels == 0) {
         int maxdim, lvls;
 
         maxdim = MIN(w, h);
         lvls = dsv_lb2(maxdim);
-        maxdim = MAX(d->params.nblocks_h, d->params.nblocks_v);
+        maxdim = MAX(p->nblocks_h, p->nblocks_v);
         /* important for HBM, otherwise we'll be doing extra work for no reason */
         while ((1 << lvls) > maxdim) {
             lvls--;
@@ -1371,8 +1951,6 @@ encode_one_frame(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
 
         enc->pyramid_levels = CLAMP(lvls, 3, DSV_MAX_PYRAMID_LEVELS);
     }
-
-    DSV_DEBUG(("gop length %d", enc->gop));
 
     mk_pyramid(enc, d->padded_frame, d->pyramid);
 
@@ -1403,32 +1981,43 @@ encode_one_frame(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
     }
     enc->mes.avg_err = 0;
 
-    if (!d->params.has_ref) {
-        if (enc->loss_map == NULL) {
-            enc->loss_map = dsv_alloc(sizeof(*enc->loss_map) * p->nblocks_h * p->nblocks_v);
+    if (d->params.has_ref) {
+        forced_intra = motion_est(enc, d);
+        if (forced_intra == 0) {
+            forced_intra = scene_change_detection(enc, d);
+        } else {
+            d->params.has_ref = 0;
         }
-    } else {
-        motion_est(enc, d);
-        forced_intra = scene_change_detection(enc, d);
     }
+
+    DSV_DEBUG(("block size %dx%d", p->blk_w, p->blk_h));
+
     if (enc->variable_i_interval) {
-        if (forced_intra == 1) {
-            int fps = (p->vidmeta->fps_num + p->vidmeta->fps_den / 2) / MAX(p->vidmeta->fps_den, 1);
+        if (forced_intra == FORCED_INTRA_NORMAL) {
             if (enc->no_i_frame_near_end && enc->total_fnum && (d->fnum + (fps / 2)) >= enc->total_fnum) {
                 /* too close to the end of clip, don't intra */
                 DSV_INFO(("RESETTING INTRA TO INTER: %d", d->fnum));
 
                 d->params.has_ref = 1;
                 forced_intra = 0;
-            } else {
-                enc->prev_gop = d->fnum;
             }
         }
     }
+    /* was set to intra, reset prev_gop */
     if (!d->params.has_ref) {
-        /* reset intra map on new intra frame */
-        memset(enc->loss_map, 0, sizeof(*enc->loss_map) * p->nblocks_h * p->nblocks_v);
-        memset(enc->changemap, 0, sizeof(*enc->changemap) * p->nblocks_h * p->nblocks_v);
+        enc->prev_gop = d->fnum;
+    }
+    /* these are accumulated throughout GOP */
+    if (enc->stab_map == NULL) {
+        enc->stab_map = dsv_alloc(sizeof(*enc->stab_map) * p->max_blocks_h * p->max_blocks_v);
+        enc->diff_map = dsv_alloc(sizeof(*enc->diff_map) * p->max_blocks_h * p->max_blocks_v);
+        enc->loss_map = dsv_alloc(sizeof(*enc->loss_map) * p->max_blocks_h * p->max_blocks_v);
+    }
+
+    if (!d->params.has_ref) {
+        /* reset loss/diff maps on new intra frame */
+        memset(enc->loss_map, 0, sizeof(*enc->loss_map) * p->max_blocks_h * p->max_blocks_v);
+        memset(enc->diff_map, 0, sizeof(*enc->diff_map) * p->max_blocks_h * p->max_blocks_v);
         enc->total_loss = 0;
     }
     quality2quant(enc, d, prev_I, forced_intra);
@@ -1482,12 +2071,15 @@ dsv_enc_init(DSV_ENCODER *enc)
     enc->rf_avg = 0;
     enc->rf_reset_count = 256;
     enc->prev_chaos = -1;
+    enc->prev_static = -1;
     enc->prev_complexity = -1;
     enc->curr_complexity = -1;
+    enc->curr_trackability = 0;
+    enc->curr_active_var = 0;
     enc->prev_quant = 0;
     enc->transform_buf_sz = 0;
 
-    enc->intra_pct_thresh = 90;
+    enc->intra_pct_thresh = 33;
     enc->stable_refresh = 24;
     enc->scene_change_pct = 85;
     enc->do_scd = 1;
@@ -1502,6 +2094,7 @@ dsv_enc_init(DSV_ENCODER *enc)
     enc->do_intra_filter = 1;
     enc->do_inter_filter = 1;
     enc->do_chroma_me = 1;
+    enc->do_adaptive_obmc = 1;
     enc->total_fnum = 0;
 }
 
@@ -1525,6 +2118,10 @@ dsv_enc_start(DSV_ENCODER *enc)
             enc->rf_reset_count = 256;
             break;
     }
+    if (enc->pyramid_levels != 0) {
+        /* 3 is minimum required */
+        enc->pyramid_levels = CLAMP(enc->pyramid_levels, 3, DSV_MAX_PYRAMID_LEVELS);
+    }
     enc->stats.iminqq[0] = INT_MAX;
     enc->stats.iminqq[1] = INT_MAX;
     enc->stats.pminqq[0] = INT_MAX;
@@ -1542,10 +2139,10 @@ dsv_enc_free(DSV_ENCODER *enc)
         encdat_unref(enc, enc->ref);
         enc->ref = NULL;
     }
-    FREE_AND_NULL(enc->stability);
     FREE_AND_NULL(enc->blockdata);
     FREE_AND_NULL(enc->sb_facs);
-    FREE_AND_NULL(enc->changemap);
+    FREE_AND_NULL(enc->stab_map);
+    FREE_AND_NULL(enc->diff_map);
     FREE_AND_NULL(enc->loss_map);
     FREE_AND_NULL(enc->transform_buf);
 }
@@ -1581,7 +2178,7 @@ extern int
 dsv_enc(DSV_ENCODER *enc, DSV_FRAME *frame, DSV_BUF *bufs)
 {
     DSV_ENCDATA *d;
-    int w, h;
+    int fw, fh;
     int nbuf = 0;
     DSV_BUF outbuf;
 
@@ -1597,13 +2194,23 @@ dsv_enc(DSV_ENCODER *enc, DSV_FRAME *frame, DSV_BUF *bufs)
 
     d->refcount = 1;
 
-    w = enc->vidmeta.width;
-    h = enc->vidmeta.height;
-    d->residual = dsv_mk_frame(enc->vidmeta.subsamp, w, h, 1);
-    d->prediction = dsv_mk_frame(enc->vidmeta.subsamp, w, h, 1);
+    if ((enc->vidmeta.width != frame->width) || (enc->vidmeta.height != frame->height)) {
+        DSV_ERROR(("metadata dimensions and input frame dimensions do not match. metadata=[%d x %d] inputframe=[%d x %d]", enc->vidmeta.width, enc->vidmeta.height, frame->width, frame->height));
+        return 0;
+    }
+    if (enc->vidmeta.subsamp != frame->format) {
+        DSV_ERROR(("metadata frame format and input frame format do not match. metadata=%d inputframe=%d", enc->vidmeta.subsamp, frame->format));
+        return 0;
+    }
 
+    fw = frame->width;
+    fh = frame->height;
     d->padded_frame = dsv_clone_frame(frame, 1);
+
+    d->residual = dsv_mk_frame(frame->format, fw, fh, 1);
+    d->prediction = dsv_mk_frame(frame->format, fw, fh, 1);
     dsv_extend_frame(d->padded_frame);
+
     dsv_frame_ref_dec(frame);
 
     d->fnum = enc->next_fnum++;
@@ -1633,6 +2240,8 @@ dsv_enc(DSV_ENCODER *enc, DSV_FRAME *frame, DSV_BUF *bufs)
         enc->stats.pminqq[0] = MIN(enc->rc_qual, enc->stats.pminqq[0]);
         enc->stats.pminqq[1] = MIN((unsigned) d->quant, enc->stats.pminqq[1]);
         enc->stats.pmins = MIN(outbuf.len, enc->stats.pmins);
+        enc->stats.lbnum += (p->blk_w == DSV_MAX_BLOCK_SIZE) || (p->blk_h == DSV_MAX_BLOCK_SIZE);
+        enc->stats.sbnum += (p->blk_w == DSV_MIN_BLOCK_SIZE) || (p->blk_h == DSV_MIN_BLOCK_SIZE);
         for (j = 0; j < p->nblocks_v; j++) {
             for (i = 0; i < p->nblocks_h; i++) {
                 DSV_MV *mv;

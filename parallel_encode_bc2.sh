@@ -44,7 +44,7 @@ enc_chunk() {
 	if [ "$(echo "$starttime > 0" | bc)" -eq 1 ]; then
 		startflag="-ss ${starttime}" # for some reason ffmpeg didnt like -ss 0.00000 so just omit it if the start time is zero.
 	fi
-	cmd="${ffmpeg_cmd} -an ${startflag} -i ${video} -pix_fmt rgb24 -f rawvideo -frames:v ${nframes} - | rgb2bc2 $dimension_string $int_framerate 2 0 1 0 - - | ${dsv_executable} e -y -inp=- -out=savedsub${i}.dsv ${encode_args} -nfr=${nframes} -noeos=1"
+	cmd="${ffmpeg_cmd} -an ${startflag} -i ${video} -pix_fmt rgb24 -f rawvideo -frames:v ${nframes} - | rgb2bc2 -s $dimension_string -fps $int_framerate - - | ${dsv_executable} e -y -inp=- -out=savedsub${i}.dsv ${encode_args} -nfr=${nframes} -noeos=1"
    # echo ${cmd}
 	eval $cmd
 }
@@ -100,6 +100,10 @@ mp_encode() {
 
 # run the multiprocess encode
 time mp_encode
+
+# how to convert a decompressed BC2 Y4M back to YCbCr
+# bc2convert -o y4m decombc2.y4m decomyuv.y4m
+
 
 exit 0
 

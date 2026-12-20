@@ -29,9 +29,8 @@
 #define METRIC_MODE METRIC_MODE_PSY
 
 #define DO_NOXMIT 1
-#define DO_GOOD_ENOUGH 1
 
-#define MAX_CANDS 128
+#define MAX_CANDS 64
 
 #define AVG2(a, b) (((a) + (b)) / 2)
 #define UAVG2(a, b) ((unsigned) ((a) + (b) + 1) >> 1)
@@ -114,6 +113,7 @@ clamp_u8(int v)
 
 #define SP_DIM    (SP_SAD_SZ + 1)
 #define HP_DIM    (SP_DIM * 2)
+#define HP_BUF_STRIDE (HP_DIM + 2)
 
 /* conversion from full-pel coords to quarter pel */
 #define QP_OFFSET(fpx, fpy) ((4 * (fpx) + (4 * (fpy)) * QP_STRIDE))
@@ -148,28 +148,11 @@ iisqrt(unsigned n)
     return res;
 }
 
-static unsigned
-sse_wxh(uint8_t *a, int as, uint8_t *b, int bs, int w, int h)
-{
-    int i, j;
-    unsigned acc = 0;
-    if (w == 0 || h == 0) {
-        return INT_MAX;
-    }
-    for (j = 0; j < h; j++) {
-        for (i = 0; i < w; i++) {
-            int dif = (a[i] - b[i]);
-            acc += dif * dif;
-        }
-        a += as;
-        b += bs;
-    }
-    return acc;
-}
-
 #define METRIC_RETURN_SAD(a, w, h) (a)
-#define METRIC_RETURN_SSE(a, w, h) (iisqrt(a)*(w)*(h)/UAVG2(w,h))
-#define METRIC_RETURN_PSY(a, w, h) (iisqrt(a)*(w)*(h)/UAVG2(w,h))
+#define METRIC_RETURN_SSE(a, w, h) (iisqrt(a)*2*(w)*(h)/((w)+(h)))
+#define METRIC_RETURN_PSY(a, w, h) (iisqrt(a)*2*(w)*(h)/((w)+(h)))
+
+#define PSY_NORM_FAC 4
 
 #define METR_TEX_INTER(tex) do {                                                \
         int d0, d1, d2, d3;                                                     \
@@ -192,20 +175,24 @@ sse_wxh(uint8_t *a, int as, uint8_t *b, int bs, int w, int h)
         (tex) = (((SQR(ht) + SQR(vt)) << 2) + SQR(diag)) >> 4;                  \
     } while (0)
 
-#define METR_CALC(acc) do {                                                     \
+#define METR_CALC(acce, acct, acca) do {                                                     \
         int tex, se;/* texture, squared error */                                \
         se = DSV_UAVG4(SQR(a1 - b1), SQR(a2 - b2), SQR(a3 - b3), SQR(a4 - b4)); \
         METR_TEX_INTER(tex);                                                    \
-        (acc) += se << psy->err_weight;                                         \
-        (acc) += tex << psy->tex_weight;                                        \
-        (acc) += SQR(s0 - s1) << psy->avg_weight;                               \
+        (acce) += se << err_weight;                                              \
+        (acct) += tex << tex_weight;                                             \
+        (acca) += SQR(s0 - s1) << avg_weight;                                    \
 } while (0)
 
 static unsigned
 metr_wxh(uint8_t *a, int as, uint8_t *b, int bs, int w, int h, PSY_COEFS *psy)
 {
     int i, j;
-    unsigned acc = 0;
+    unsigned acce = 0, acct = 0, acca = 0;
+    int err_weight = psy->err_weight;
+    int tex_weight = psy->tex_weight;
+    int avg_weight = psy->avg_weight;
+
     for (j = 0; j < h / 2; j++) {
         uint8_t *acur = a;
         uint8_t *anxt = a + as;
@@ -223,156 +210,135 @@ metr_wxh(uint8_t *a, int as, uint8_t *b, int bs, int w, int h, PSY_COEFS *psy)
             b3 = *bnxt++;
             b4 = *bnxt++;
             s1 = DSV_UAVG4(b1, b2, b3, b4);
-            METR_CALC(acc);
+            METR_CALC(acce, acct, acca);
         }
         a += 2 * as;
         b += 2 * bs;
     }
-    return METRIC_RETURN_PSY(acc, w, h);
+    return METRIC_RETURN_PSY(((acce + acct + acca) * PSY_NORM_FAC >> (err_weight + tex_weight + avg_weight)), w, h);
 }
 
-static unsigned
-qpsad(uint8_t *a, int as, uint8_t *b, PSY_COEFS *psy)
+static int
+block_avg(uint8_t *a, int as, int w, int h)
 {
-#if METRIC_MODE == METRIC_MODE_SAD
     int i, j;
-    unsigned acc = 0;
-    for (j = 0; j < SP_SAD_SZ ; j++) {
-        for (i = 0; i < SP_SAD_SZ; i++) {
-            int dif = (a[i] - b[QP_OFFSET(i, j)]);
-            acc += abs(dif);
+    int avg = 0;
+    if (w == 0 || h == 0) {
+        return 0;
+    }
+    for (j = 0; j < h; j++) {
+        for (i = 0; i < w; i++) {
+            avg += a[i];
         }
         a += as;
     }
-    return METRIC_RETURN_SAD(acc, SP_SAD_SZ, SP_SAD_SZ);
-#elif METRIC_MODE == METRIC_MODE_SSE
-    int i, j;
-    unsigned acc = 0;
-    for (j = 0; j < SP_SAD_SZ ; j++) {
-        for (i = 0; i < SP_SAD_SZ; i++) {
-            int dif = (a[i] - b[QP_OFFSET(i, j)]);
-            acc += dif * dif;
-        }
-        a += as;
-    }
-    return METRIC_RETURN_SSE(acc, SP_SAD_SZ, SP_SAD_SZ);
-#elif METRIC_MODE == METRIC_MODE_PSY
-    int i, j;
-    unsigned acc = 0;
-    for (j = 0; j < SP_SAD_SZ / 2; j++) {
-        int ap = 0;
-        for (i = 0; i < SP_SAD_SZ / 2; i++) {
-            int a1, a2, a3, a4, b1, b2, b3, b4, s0, s1;
-            a1 = a[ap];
-            a2 = a[ap + 1];
-            a3 = a[ap + as];
-            a4 = a[ap + 1 + as];
-            s0 = DSV_UAVG4(a1, a2, a3, a4);
-            b1 = b[QP_OFFSET(i * 2, j * 2)];
-            b2 = b[QP_OFFSET(i * 2 + 1, j * 2)];
-            b3 = b[QP_OFFSET(i * 2, j * 2 + 1)];
-            b4 = b[QP_OFFSET(i * 2 + 1, j * 2 + 1)];
-            s1 = DSV_UAVG4(b1, b2, b3, b4);
-            ap += 2;
-            METR_CALC(acc);
-        }
-        a += 2 * as;
-    }
-    return METRIC_RETURN_PSY(acc, SP_SAD_SZ, SP_SAD_SZ);
-#endif
+    return avg / (w * h);
 }
-static unsigned
-intra_metr_wxh(uint8_t *a, int as, int dc, int w, int h, PSY_COEFS *psy)
+
+static int
+fastavg(uint8_t *a, int as, int w, int h)
 {
+#define MAKE_AVG_CASE(sz)                            \
+        case sz:                                     \
+            switch (h) {                             \
+                case sz:                             \
+                    return block_avg(a, as, sz, sz); \
+                default:                             \
+                    return block_avg(a, as, sz, h);  \
+            }                                        \
+            break
+    switch (w) {
+        MAKE_AVG_CASE(4);
+        MAKE_AVG_CASE(8);
+        MAKE_AVG_CASE(16);
+        MAKE_AVG_CASE(32);
+        default:
+            break;
+    }
+    return block_avg(a, as, w, h);
+}
+
+/* psychovisual metric */
+static int
+block_detail(uint8_t *a, int as, int w, int h, int dc)
+{
+    int i, j;
+    unsigned acce = 0;
+
 #if METRIC_MODE == METRIC_MODE_SAD
     {
-        int i, j;
-        unsigned acc = 0;
         for (j = 0; j < h ; j++) {
             for (i = 0; i < w; i++) {
                 int dif = (a[i] - dc);
-                acc += abs(dif);
+                acce += abs(dif);
             }
             a += as;
         }
-        (void) psy;
-        return METRIC_RETURN_SAD(acc, w, h);
+        return METRIC_RETURN_SAD(acce, w, h);
     }
 #elif METRIC_MODE == METRIC_MODE_SSE
     {
-        int i, j;
-        unsigned acc = 0;
         for (j = 0; j < h ; j++) {
             for (i = 0; i < w; i++) {
                 int dif = (a[i] - dc);
-                acc += dif * dif;
+                acce += dif * dif;
             }
             a += as;
         }
-        (void) psy;
-        return METRIC_RETURN_SSE(acc, w, h);
+        return METRIC_RETURN_SSE(acce, w, h);
     }
 #elif METRIC_MODE == METRIC_MODE_PSY
-    int i, j;
-    unsigned acc = 0;
+    unsigned acct = 0, acca = 0;
+
     for (j = 0; j < h / 2; j++) {
         uint8_t *acur = a;
         uint8_t *anxt = a + as;
         for (i = 0; i < w / 2; i++) {
-            int a1, a2, a3, a4, s0, s1;
+            int a1, a2, a3, a4, s0, tex, se;/* texture, squared error */
             a1 = *acur++;
             a2 = *acur++;
             a3 = *anxt++;
             a4 = *anxt++;
             s0 = DSV_UAVG4(a1, a2, a3, a4);
-            s1 = dc;
-            {
-                int tex, se;/* texture, squared error */
-                se = ((unsigned) (SQR(a1 - dc) + SQR(a2 - dc) + SQR(a3 - dc) + SQR(a4 - dc) + 2) >> 2);
-                METR_TEX_INTRA(tex);
-                acc += se << psy->err_weight;
-                acc += tex << psy->tex_weight;
-                acc += SQR(s0 - s1) << psy->avg_weight;
-            };
+            se = DSV_UAVG4(SQR(a1 - dc), SQR(a2 - dc), SQR(a3 - dc), SQR(a4 - dc));
+            METR_TEX_INTRA(tex);
+            acce += se;
+            acct += tex;
+            acca += SQR(s0 - dc);
         }
         a += 2 * as;
     }
-    return METRIC_RETURN_PSY(acc, w, h);
+    return METRIC_RETURN_PSY((acce + acct + acca), w, h);
 #endif
 }
 
-static unsigned
-fastsse(uint8_t *a, int as, uint8_t *b, int bs, int w, int h)
+static int
+fastdetail(uint8_t *a, int as, int w, int h, unsigned *avg)
 {
+    int dc;
+
+    if (w == 0 || h == 0) {
+        return 0;
+    }
+    dc = fastavg(a, as, w, h);
+    *avg = dc;
+#define MAKE_DETAIL_CASE(sz)                                \
+        case sz:                                            \
+            switch (h) {                                    \
+                case sz:                                    \
+                    return block_detail(a, as, sz, sz, dc); \
+                default:                                    \
+                    return block_detail(a, as, sz, h, dc);  \
+            }                                               \
+            break
     switch (w) {
-        case 8:
-            switch (h) {
-                case 8:
-                    return sse_wxh(a, as, b, bs, 8, 8);
-                default:
-                    return sse_wxh(a, as, b, bs, 8, h);
-            }
-            break;
-        case 16:
-            switch (h) {
-                case 16:
-                    return sse_wxh(a, as, b, bs, 16, 16);
-                default:
-                    return sse_wxh(a, as, b, bs, 16, h);
-            }
-            break;
-        case 32:
-            switch (h) {
-                case 32:
-                    return sse_wxh(a, as, b, bs, 32, 32);
-                default:
-                    return sse_wxh(a, as, b, bs, 32, h);
-            }
-            break;
+        MAKE_DETAIL_CASE(4);
+        MAKE_DETAIL_CASE(8);
+        MAKE_DETAIL_CASE(16);
         default:
             break;
     }
-    return sse_wxh(a, as, b, bs, w, h);
+    return block_detail(a, as, w, h, dc);
 }
 
 static unsigned
@@ -397,35 +363,35 @@ fastmetr(uint8_t *a, int as, uint8_t *b, int bs, int w, int h, PSY_COEFS *psy)
         return METRIC_RETURN_SAD(acc, w, h);
     }
 #elif METRIC_MODE == METRIC_MODE_SSE
-    (void) psy;
-    bs = fastsse(a, as, b, bs, w, h);
-    return METRIC_RETURN_SSE(bs, w, h);
+    {
+        int i, j;
+        unsigned acc = 0;
+        for (j = 0; j < h ; j++) {
+            for (i = 0; i < w; i++) {
+                int dif = (a[i] - b[i]);
+                acc += dif * dif;
+            }
+            a += as;
+            b += bs;
+        }
+        (void) psy;
+        return METRIC_RETURN_SSE(acc, w, h);
+    }
 #elif METRIC_MODE == METRIC_MODE_PSY
+#define MAKE_METR_CASE(sz)                                        \
+        case sz:                                                  \
+            switch (h) {                                          \
+                case sz:                                          \
+                    return metr_wxh(a, as, b, bs, sz, sz, psy);   \
+                default:                                          \
+                    return metr_wxh(a, as, b, bs, sz, h, psy);    \
+            }                                                     \
+            break
     switch (w) {
-        case 8:
-            switch (h) {
-                case 8:
-                    return metr_wxh(a, as, b, bs, 8, 8, psy);
-                default:
-                    return metr_wxh(a, as, b, bs, 8, h, psy);
-            }
-            break;
-        case 16:
-            switch (h) {
-                case 16:
-                    return metr_wxh(a, as, b, bs, 16, 16, psy);
-                default:
-                    return metr_wxh(a, as, b, bs, 16, h, psy);
-            }
-            break;
-        case 32:
-            switch (h) {
-                case 32:
-                    return metr_wxh(a, as, b, bs, 32, 32, psy);
-                default:
-                    return metr_wxh(a, as, b, bs, 32, h, psy);
-            }
-            break;
+        MAKE_METR_CASE(4);
+        MAKE_METR_CASE(8);
+        MAKE_METR_CASE(16);
+        MAKE_METR_CASE(32);
         default:
             break;
     }
@@ -433,47 +399,51 @@ fastmetr(uint8_t *a, int as, uint8_t *b, int bs, int w, int h, PSY_COEFS *psy)
 #endif
 }
 
-/* corresponds to switch statement in hier_metr */
-#define SQUARED_LEVELS(lvl) ((lvl) > 1)
 static unsigned
-hier_metr(int level, uint8_t *a, int as, uint8_t *b, int bs, int w, int h, PSY_COEFS *psy)
+metr_sp(uint8_t *a, int as, uint8_t *b, PSY_COEFS *psy)
 {
-    /* change metric depending on level in hierarchy */
-    if (SQUARED_LEVELS(level)) {
-        return fastsse(a, as, b, bs, w, h);
-    }
-    return fastmetr(a, as, b, bs, w, h, psy);
-}
-
-static int
-mv_cost(DSV_MV *vecs, DSV_PARAMS *p, int i, int j, int mx, int my, int q, int level)
-{
-    int sqr, cost;
-
-    sqr = SQUARED_LEVELS(level);
-    cost = dsv_mv_cost(vecs, p, i, j, mx, my, q, sqr);
-    cost = MIN(cost, 1 << 19);
-    if (sqr) {
-        return cost * (q * q >> DSV_MAX_QP_BITS) >> (DSV_MAX_QP_BITS - 2);
-    }
-    return 3 * cost * q >> DSV_MAX_QP_BITS;
-}
-
-static int
-block_avg(uint8_t *a, int as, int w, int h)
-{
+#if (METRIC_MODE == METRIC_MODE_SAD) || (METRIC_MODE == METRIC_MODE_SSE)
+    return fastmetr(a, as, b, SP_SAD_SZ, SP_SAD_SZ, SP_SAD_SZ, psy);
+#elif METRIC_MODE == METRIC_MODE_PSY
     int i, j;
-    int avg = 0;
-    if (w == 0 || h == 0) {
-        return 0;
-    }
-    for (j = 0; j < h; j++) {
-        for (i = 0; i < w; i++) {
-            avg += a[i];
+    unsigned acce = 0, acct = 0, acca = 0;
+    int err_weight = psy->err_weight;
+    int tex_weight = psy->tex_weight;
+    int avg_weight = psy->avg_weight;
+
+    for (j = 0; j < (SP_SAD_SZ / 2); j++) {
+        uint8_t *acur = a;
+        uint8_t *anxt = a + as;
+        uint8_t *bcur = b;
+        uint8_t *bnxt = b + SP_SAD_SZ;
+        for (i = 0; i < (SP_SAD_SZ / 2); i++) {
+            int a1, a2, a3, a4, b1, b2, b3, b4, s0, s1;
+            a1 = *acur++;
+            a2 = *acur++;
+            a3 = *anxt++;
+            a4 = *anxt++;
+            s0 = DSV_UAVG4(a1, a2, a3, a4);
+            b1 = *bcur++;
+            b2 = *bcur++;
+            b3 = *bnxt++;
+            b4 = *bnxt++;
+            s1 = DSV_UAVG4(b1, b2, b3, b4);
+            METR_CALC(acce, acct, acca);
         }
-        a += as;
+        a += 2 * as;
+        b += 2 * SP_SAD_SZ;
     }
-    return avg / (w * h);
+    return METRIC_RETURN_PSY(((acce + acct + acca) * PSY_NORM_FAC >> (err_weight + tex_weight + avg_weight)), SP_SAD_SZ, SP_SAD_SZ);
+#endif
+}
+
+static int
+mv_cost(DSV_MV *vecs, DSV_PARAMS *p, int i, int j, int mx, int my, int q)
+{
+    int cost;
+
+    cost = dsv_mv_cost(vecs, p, i, j, mx, my, q);
+    return MIN(cost, 1 << 19);
 }
 
 #define EPRM_I (1 << 0) /* intra */
@@ -482,93 +452,32 @@ block_avg(uint8_t *a, int as, int w, int h)
 
 /* determine if this block needs EPRM */
 static void
-calc_EPRM(DSV_PLANE *src, DSV_PLANE *mvr, int avg_src, int avg_ref, int w, int h, int *eprm)
+calc_EPRM(uint8_t *srcp, int src_stride, uint8_t *mvrp, int mvr_stride, int avg_src, int avg_ref, int w, int h, int *eprm)
 {
     int i, j, clipi = 0, clipd = 0, clipr = 0;
-    uint8_t *srcp = src->data;
-    uint8_t *mvrp = mvr->data;
 
     avg_src -= 128;
     avg_ref -= 128;
-    *eprm = 0;
+
     for (j = 0; j < h; j++) {
+        /* nice and auto-vectorizable */
         for (i = 0; i < w; i++) {
             int sp = srcp[i];
             int mp = mvrp[i];
-
+            int diff = sp - mp;
             /* see if MV pred or intra pred would clip and require EPRM */
-            if (!clipr) {
-                clipr = (sp > (mp + 127)) || (sp < (mp - 128));
-            }
-            if (!clipi) {
-                clipi = (avg_ref > sp) || (avg_ref < (sp - 255));
-            }
-            if (!clipd) {
-                clipd = (avg_src > sp) || (avg_src < (sp - 255));
-            }
-            if (clipi && clipd && clipr) {
-                *eprm = EPRM_I | EPRM_D | EPRM_R;
-                return;
-            }
+            clipr |= (diff > 127) | (diff < -128);
+            clipi |= (avg_ref > sp) | (avg_ref < (sp - 255));
+            clipd |= (avg_src > sp) | (avg_src < (sp - 255));
         }
-        srcp += src->stride;
-        mvrp += mvr->stride;
-    }
-    if (clipi) {
-        *eprm |= EPRM_I;
-    }
-    if (clipd) {
-        *eprm |= EPRM_D;
-    }
-    if (clipr) {
-        *eprm |= EPRM_R;
-    }
-}
-
-static int
-block_var(uint8_t *a, int as, int w, int h, unsigned *avg)
-{
-    int i, j;
-    int s = 0, var = 0;
-    uint8_t *ptr;
-    if (w == 0 || h == 0) {
-        return 0;
-    }
-    ptr = a;
-    j = h;
-    while (j-- > 0) {
-        for (i = 0; i < w; i++) {
-            s += ptr[i];
+        if (clipi && clipd && clipr) {
+            *eprm = EPRM_I | EPRM_D | EPRM_R;
+            return;
         }
-        ptr += as;
+        srcp += src_stride;
+        mvrp += mvr_stride;
     }
-    s /= (w * h);
-    *avg = s;
-    ptr = a;
-    for (j = 0; j < h; j++) {
-        for (i = 0; i < w; i++) {
-            var += abs(ptr[i] - s);
-        }
-        ptr += as;
-    }
-    return var;
-}
-
-/* psychovisual metric */
-static int
-block_detail(uint8_t *a, int as, int w, int h, unsigned *avg)
-{
-    PSY_COEFS psy;
-
-    if (w == 0 || h == 0) {
-        return 0;
-    }
-
-    *avg = block_avg(a, as, w, h);
-    psy.err_weight = 0;
-    psy.tex_weight = 0;
-    psy.avg_weight = 0;
-    return intra_metr_wxh(a, as, *avg, w, h, &psy);
+    *eprm = (clipi ? EPRM_I : 0) | (clipd ? EPRM_D : 0) | (clipr ? EPRM_R : 0);
 }
 
 /* downsample block */
@@ -593,122 +502,143 @@ dsb(uint8_t *a, int as, int bw, int bh, uint8_t *out, int os)
     }
 }
 
-static void
-c_average(DSV_PLANE *p, int x, int y, int w, int h, int *uavg, int *vavg)
-{
-    DSV_PLANE *u = &p[1];
-    DSV_PLANE *v = &p[2];
-    int i, j, su = 0, sv = 0;
-    uint8_t *ptrU, *ptrV;
-
-    ptrU = DSV_GET_XY(u, x, y);
-    ptrV = DSV_GET_XY(v, x, y);
-    for (j = 0; j < h; j++) {
-        for (i = 0; i < w; i++) {
-            su += ptrU[i];
-            sv += ptrV[i];
-        }
-        ptrU += u->stride;
-        ptrV += v->stride;
-    }
-    *uavg = su / (w * h);
-    *vavg = sv / (w * h);
-}
-
 #define BUF_DIM (SP_DIM + 1)
-/* upsample reference block 4x (to qpel resolution) */
+/* upsample reference block 2x (to hpel resolution) */
 static void
-subpel4x(uint8_t *dec, uint8_t *ref, int rs)
+subpel2x(uint8_t *hp, uint8_t *ref, int rs)
 {
     int16_t buf[(BUF_DIM + 3) * BUF_DIM];
-    uint8_t halfpel[HP_DIM + 2][HP_DIM + 2];
     int i, j;
 
-    for (j = 0; j < (BUF_DIM + 3); j++) {
+    for (j = 0; j < BUF_DIM + 3; j++) {
         uint8_t *r = ref + (j - 1) * rs;
         for (i = 0; i < BUF_DIM; i++) {
             buf[i + j * BUF_DIM] = DSV_HPF_ME(r[i - 1], r[i], r[i + 1], r[i + 2]);
         }
     }
-    /* hpel via 4-tap filter */
-    for (j = 0; j < BUF_DIM; j++) {
-        uint8_t *r = ref;
-        for (i = 0; i < BUF_DIM; i++) {
-            int i2, j2;
-            int h, v, hv;
-            int x = i + j * BUF_DIM;
 
-            h  = DSV_HPF_ME(r[i - 1], r[i], r[i + 1], r[i + 2]);
-            v  = DSV_HPF_ME(r[i - rs], r[i], r[i + rs], r[i + 2 * rs]);
-            hv = DSV_HPF_ME(buf[x + 0 * BUF_DIM], buf[x + BUF_DIM], buf[x + 2 * BUF_DIM], buf[x + 3 * BUF_DIM]);
+    for (j = 0; j < BUF_DIM; j++) {
+        uint8_t *hp0, *hp1;
+
+        hp0 = hp + (2 * j) * HP_BUF_STRIDE;
+        hp1 = hp0 + HP_BUF_STRIDE;
+
+        for (i = 0; i < BUF_DIM; i++) {
+            int x, h, v, hv, i2;
+
+            x = i + j * BUF_DIM;
+            h = buf[x + BUF_DIM];
+            v = DSV_HPF_ME(ref[i - rs], ref[i], ref[i + rs], ref[i + 2 * rs]);
+            hv = DSV_HPF_ME(buf[x], buf[x + BUF_DIM], buf[x + 2 * BUF_DIM], buf[x + 3 * BUF_DIM]);
 
             i2 = i * 2;
-            j2 = j * 2;
-
-            halfpel[j2 + 0][i2 + 0] = r[i];
-            halfpel[j2 + 0][i2 + 1] = clamp_u8((h + DSV_ME_HP_ADD) >> DSV_ME_HP_SHF);
-            halfpel[j2 + 1][i2 + 0] = clamp_u8((v + DSV_ME_HP_ADD) >> DSV_ME_HP_SHF);
-            halfpel[j2 + 1][i2 + 1] = clamp_u8((hv + (1 << (DSV_ME_HP_SHF + DSV_ME_HP_SHF - 1))) >> (DSV_ME_HP_SHF + DSV_ME_HP_SHF));
+            hp0[i2 + 0] = ref[i];
+            hp0[i2 + 1] = clamp_u8((h + DSV_ME_HP_ADD) >> DSV_ME_HP_SHF);
+            hp1[i2 + 0] = clamp_u8((v + DSV_ME_HP_ADD) >> DSV_ME_HP_SHF);
+            hp1[i2 + 1] = clamp_u8((hv + (1 << (2 * DSV_ME_HP_SHF - 1))) >> (2 * DSV_ME_HP_SHF));
         }
         ref += rs;
-    }
-    /* qpel via bilinear */
-    for (j = 0; j < HP_DIM; j++) {
-        uint8_t *d = dec;
-        for (i = 0; i < HP_DIM; i++) {
-            int p, rx, ry, rxy;
-
-            p   = halfpel[j][i];
-            rx  = halfpel[j][i + 1];
-            ry  = halfpel[j + 1][i];
-            rxy = halfpel[j + 1][i + 1];
-
-            d[0] = p;
-            d[1] = UAVG2(p, rx);
-            d[QP_STRIDE + 0] = UAVG2(p, ry);
-            d[QP_STRIDE + 1] = DSV_UAVG4(p, rx, ry, rxy);
-
-            d += 2;
-        }
-        dec += 2 * QP_STRIDE; /* skip a row */
     }
 }
 
 static void
+bilinear_qpel(uint8_t *dst, uint8_t *src, int dxq, int dyq)
+{
+    int i, j, idx;
+    uint8_t *l0, *l1;
+    /* (1,1) offset */
+    dxq += 4;
+    dyq += 4;
+    l0 = src + (dxq >> 1) + (dyq >> 1) * HP_BUF_STRIDE;
+    switch ((dxq & 1) | ((dyq & 1) << 1)) {
+        case 0:
+            for (j = 0; j < SP_SAD_SZ; j++) {
+                for (i = 0; i < SP_SAD_SZ; i++) {
+                    dst[i] = l0[i * 2];
+                }
+                dst += SP_SAD_SZ;
+                l0 += 2 * HP_BUF_STRIDE;
+            }
+            break;
+        case 1:
+            for (j = 0; j < SP_SAD_SZ; j++) {
+                for (i = 0; i < SP_SAD_SZ; i++) {
+                    idx = i * 2;
+                    dst[i] = UAVG2(l0[idx], l0[idx + 1]);
+                }
+                dst += SP_SAD_SZ;
+                l0 += 2 * HP_BUF_STRIDE;
+            }
+            break;
+        case 2:
+            for (j = 0; j < SP_SAD_SZ; j++) {
+                l1 = l0 + HP_BUF_STRIDE;
+                for (i = 0; i < SP_SAD_SZ; i++) {
+                    dst[i] = UAVG2(l0[i * 2], l1[i * 2]);
+                }
+                dst += SP_SAD_SZ;
+                l0 += 2 * HP_BUF_STRIDE;
+            }
+            break;
+        default:
+            for (j = 0; j < SP_SAD_SZ; j++) {
+                l1 = l0 + HP_BUF_STRIDE;
+                for (i = 0; i < SP_SAD_SZ; i++) {
+                    idx = i * 2;
+                    dst[i] = DSV_UAVG4(l0[idx], l0[idx + 1], l1[idx], l1[idx + 1]);
+                }
+                dst += SP_SAD_SZ;
+                l0 += 2 * HP_BUF_STRIDE;
+            }
+            break;
+    }
+}
+
+typedef struct {
+    unsigned total_energy; /* src + rec combined */
+    unsigned total_energy_dc, total_energy_ac;
+    unsigned energy_src, energy_rec; /* DC + AC combined */
+    DSV_SBC signed_dc;
+} HAAR_REPORT;
+
+static void
 haar(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl)
 {
-    int x, y, woff, hoff, ws, hs, oddw, oddh;
+    int x, y, woff, hoff, ws, hs;
     int x0, x1, x2, x3;
     int n2x2_w, n2x2_h;
-    DSV_SBC *ll, *lh, *hl, *hh;
-    DSV_SBC *dpLL, *dpLH, *dpHL, *dpHH;
+    DSV_SBC *sl, *ll, *lh, *hl, *hh;
+    DSV_SBC *spLL, *dpLL, *dpLH, *dpHL, *dpHH;
 
     woff = DSV_ROUND_SHIFT(width, lvl);
     hoff = DSV_ROUND_SHIFT(height, lvl);
 
     ws = DSV_ROUND_SHIFT(width, lvl - 1);
     hs = DSV_ROUND_SHIFT(height, lvl - 1);
-    oddw = ws & 1;
-    oddh = hs & 1;
-    n2x2_w = ws - oddw;
-    n2x2_h = hs - oddh;
 
+    n2x2_w = (ws - (ws & 1)) >> 1; /* down to nearest even */
+    n2x2_h = (hs - (hs & 1)) >> 1;
+    if (n2x2_w == 0 || n2x2_h == 0) {
+        return;
+    }
+    spLL = src;
     dpLL = dst;
     dpLH = dst + woff;
     dpHL = dst + hoff * width;
     dpHH = dst + woff + hoff * width;
-    for (y = 0; y < n2x2_h; y += 2) {
+    for (y = 0; y < n2x2_h; y++) {
         DSV_SBC *spA, *spB;
 
+        sl = spLL;
         ll = dpLL;
         lh = dpLH;
         hl = dpHL;
         hh = dpHH;
 
-        spA = src + y * width;
-        spB = spA + width;
-        for (x = 0; x < n2x2_w; x += 2) {
-            int s0, s1, d0, d1;
+        spA = src;
+        spB = src + width;
+        for (x = 0; x < n2x2_w; x++) {
+            int dc, s0, s1, d0, d1;
 
             x0 = spA[0];
             x1 = spA[1];
@@ -720,92 +650,62 @@ haar(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl)
             d0 = x0 - x1;
             d1 = x2 - x3;
 
-            ll[0] = s0 + s1; /* LL */
-            lh[0] = d0 + d1; /* LH */
-            hl[0] = s0 - s1; /* HL */
-            hh[0] = d0 - d1; /* HH */
+            dc = s0 + s1;
 
-            ll++;
-            lh++;
-            hl++;
-            hh++;
+            *sl++ = dc; /* LL */
+            *ll++ = dc; /* LL */
+            *lh++ = d0 + d1; /* LH */
+            *hl++ = s0 - s1; /* HL */
+            *hh++ = d0 - d1; /* HH */
 
             spA += 2;
             spB += 2;
         }
+        src += 2 * width;
+        spLL += width;
         dpLL += width;
         dpLH += width;
         dpHL += width;
         dpHH += width;
     }
-    ws *= sizeof(DSV_SBC);
-    while (hs-- > 0) {
-        memcpy(src, dst, ws);
-        src += width;
-        dst += width;
-    }
 }
-
-typedef struct {
-    unsigned total_energy, total_energy_dc, total_energy_ac; /* src + rec combined */
-    unsigned energy_src, energy_rec; /* DC + AC combined */
-} HAAR_REPORT;
 
 static void
 haar_energy(DSV_HME *hme, uint8_t *a, int as, uint8_t *b, int bs, int w, int h,
-        int intra, unsigned ratio, HAAR_REPORT *report)
+        int intra, HAAR_REPORT *report, int chroma)
 {
-    int lvls, l, s, x, y, oddw, oddh;
+    int lvls, l, s, x, y;
     DSV_SBC temp_src[SQR(DSV_MAX_BLOCK_SIZE)];
     DSV_SBC temp_dst[SQR(DSV_MAX_BLOCK_SIZE)];
-    unsigned mx, en_src = 0, en_rec = 0;
-    unsigned q = hme->avg_quant;
+    unsigned mx, en_src = 0, en_rec = 0, unsigned_dc;
     DSV_SBC *d;
-    DSV_FMETA fm;
-
-    memset(&fm, 0, sizeof(fm));
+    DSV_FMETA *fm = hme->fm;
+    /* make even */
+    w -= (w & 1);
+    h -= (h & 1);
     if (w == 0 || h == 0) {
         memset(report, 0, sizeof(*report));
         return;
     }
+    fm->cur_plane = chroma;
 
-    fm.params = hme->params;
-    fm.isP = 1;
-    fm.cur_plane = 0;
-
-    oddw = w & 1;
-    oddh = h & 1;
-    /* make even */
-    w += oddw;
-    h += oddh;
     d = temp_src;
 
     if (intra >= 0) {
-        for (y = 0; y < h - oddh; y++) {
-            for (x = 0; x < w - oddw; x++) {
-                d[x] = (a[x] - intra);
-            }
-            if (oddw) {
-                d[x] = 0;
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                *d++ = (a[x] - intra);
             }
             a += as;
-            d += w;
         }
     } else {
-        for (y = 0; y < h - oddh; y++) {
-            for (x = 0; x < w - oddw; x++) {
-                d[x] = (a[x] - b[x]);
-            }
-            if (oddw) {
-                d[x] = 0;
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                *d++ = (a[x] - b[x]);
             }
             a += as;
             b += bs;
-            d += w;
         }
-    }
-    if (oddh) {
-        memset(d, 0, sizeof(DSV_SBC) * w);
     }
     mx = MAX(w, h);
     lvls = dsv_lb2(mx);
@@ -815,63 +715,82 @@ haar_energy(DSV_HME *hme, uint8_t *a, int as, uint8_t *b, int bs, int w, int h,
     for (l = 1; l <= lvls; l++) {
         haar(temp_src, temp_dst, w, h, l);
     }
-    report->total_energy_dc = 0;
+    report->signed_dc = temp_src[0];
+    unsigned_dc = abs(temp_src[0]);
+    report->total_energy_dc = 2 * unsigned_dc;
+    en_src += unsigned_dc;
+    en_rec += unsigned_dc;
+
     report->total_energy_ac = 0;
     for (l = 0; l < lvls; l++) {
+        int ws, hs, hoffset;
         /* approximately match P quant (hzcc.c) */
-        unsigned lq = q;
-        if (l >= 4) {
-            lq = dsv_lfquant(&fm, q);
-        } else {
-            lq = dsv_hfquant(&fm, q, -1, 3 - l);
-        }
-        lq = (1 << 15) / (lq * 2);
-        /* go thru LL,LH,HL,HH subbands, skip LL for all but the lowest freq */
-        for (s = (l ? 1 : 0); s < 4; s++) {
+        unsigned lq = hme->rdo_iquant[chroma][l];
+        ws = DSV_ROUND_SHIFT(w, lvls - l);
+        hs = DSV_ROUND_SHIFT(h, lvls - l);
+        hoffset = hs * w;
+        /* go thru LH,HL,HH subbands */
+        for (s = 1; s < 4; s++) {
             DSV_SBC *sp;
-            int ws, hs, offset = 0;
             unsigned sb_energy_src = 0;
             unsigned sb_energy_rec = 0;
-            unsigned sq = (s == 0) ? (1 << 15) : lq;
+            int offset = 0;
 
-            ws = DSV_ROUND_SHIFT(w, lvls - l);
-            hs = DSV_ROUND_SHIFT(h, lvls - l);
             if (s & 1) { /* L */
                 offset += ws;
             }
             if (s & 2) { /* H */
-                offset += hs * w;
+                offset += hoffset;
             }
-            sp = temp_src + offset;
+            sp = temp_dst + offset;
             for (y = 0; y < hs; y++) {
                 for (x = 0; x < ws; x++) {
                     unsigned tmp = abs(sp[x]);
                     sb_energy_src += tmp;
-                    sb_energy_rec += tmp * sq >> 15;
+                    sb_energy_rec += tmp * lq >> 15;
                 }
                 sp += w;
             }
-            if (s == 0) {
-                report->total_energy_dc = sb_energy_src + sb_energy_rec;
-            } else {
-                report->total_energy_ac += sb_energy_src + sb_energy_rec;
-            }
-            if (intra < 0 && (s != 0)) {
-                /* inter, so factor the subpel ratio into the energy computation */
-                sb_energy_src = (sb_energy_src * ratio) >> 5;
-                sb_energy_rec = (sb_energy_rec * ratio) >> 5;
-            }
+            report->total_energy_ac += sb_energy_src + sb_energy_rec;
             en_src += sb_energy_src;
             en_rec += sb_energy_rec;
         }
     }
+
     report->energy_src = en_src;
     report->energy_rec = en_rec;
     report->total_energy = en_src + en_rec;
 }
 
+static void
+fasthaar(DSV_HME *hme, uint8_t *a, int as, uint8_t *b, int bs, int w, int h,
+        int intra, HAAR_REPORT *report, int chroma)
+{
+#define MAKE_HAAR_CASE(sz)                                                           \
+        case sz:                                                                     \
+            switch (h) {                                                             \
+                case sz:                                                             \
+                    haar_energy(hme, a, as, b, bs, sz, sz, intra, report, chroma);   \
+                    break;                                                           \
+                default:                                                             \
+                    haar_energy(hme, a, as, b, bs, sz, h, intra, report, chroma);    \
+                    break;                                                           \
+            }                                                                        \
+            break
+
+    switch (w) {
+        MAKE_HAAR_CASE(4);
+        MAKE_HAAR_CASE(8);
+        MAKE_HAAR_CASE(16);
+        MAKE_HAAR_CASE(32);
+        default:
+            haar_energy(hme, a, as, b, bs, w, h, intra, report, chroma);
+            break;
+    }
+}
+
 #define INTRA_SB_FAC(var) (255 - clamp_u8(128 - abs((dsv_flb2(var) >> 3) - 128)))
-#define INTER_SB_FAC(var, err) clamp_u8((dsv_flb2(((var) + 1) * 16) * 2) / (1 + (err)))
+#define INTER_SB_FAC(var, err) clamp_u8((dsv_flb2(((var) + 1) * 8) * 2) / (1 + (err)))
 
 /* compute per-subblock factors used for AQ in hzcc.c */
 static void
@@ -899,65 +818,65 @@ calc_sb_facs(uint8_t *facs, int nxb, unsigned vars[4], unsigned luma_resid[4], u
 
 /* full-pel error of luma and chroma */
 static void
-yuv_residual_energy(DSV_HME *hme, unsigned err_src[3], unsigned err_rec[3], unsigned luma_sub[4], DSV_FRAME *src, DSV_FRAME *ref,
+yuv_residual_energy(DSV_HME *hme, unsigned err_src[3], unsigned err_rec[3],
+        unsigned luma_total_energies[4], unsigned sub_src[4],
+        DSV_FRAME *src, DSV_FRAME *ref,
         int bx, int by, int brx, int bry, int bw, int bh,
-        int cbx, int cby, int cbrx, int cbry, int cbw, int cbh, unsigned ratio)
+        int cbx, int cby, int cbrx, int cbry, int cbw, int cbh)
 {
-    int f, g, z;
+    int f, g, z, subpos;
     DSV_PLANE *sp, *rp;
+    unsigned sub_rec[4];
 
     sp = src->planes;
     rp = ref->planes;
 
     bw /= 2;
     bh /= 2;
-    cbw /= 2;
-    cbh /= 2;
+    subpos = 0;
+    for (g = 0; g <= bh; g += (bh + !bh)) {
+        for (f = 0; f <= bw; f += (bw + !bw)) {
+            HAAR_REPORT report;
 
-    for (z = 0; z < 3; z++) {
-        unsigned sub_src[4], sub_rec[4];
-        int subpos = 0;
+            fasthaar(hme,
+                    DSV_GET_XY(sp + 0, bx + f, by + g), sp[0].stride,
+                    DSV_GET_XY(rp + 0, brx + f, bry + g), rp[0].stride,
+                    bw, bh, -1, &report, 0);
 
-        memset(sub_src, 0, sizeof(sub_src));
-        memset(sub_rec, 0, sizeof(sub_rec));
-        for (g = 0; g <= bh; g += (bh + !bh)) {
-            for (f = 0; f <= bw; f += (bw + !bw)) {
-                uint8_t *src_d, *ref_d;
-                HAAR_REPORT report;
-
-                src_d = DSV_GET_XY(&sp[z], bx, by) + (f + g * sp[z].stride);
-                ref_d = DSV_GET_XY(&rp[z], brx, bry) + (f + g * rp[z].stride);
-
-                haar_energy(hme,
-                        src_d, sp[z].stride,
-                        ref_d, rp[z].stride, bw, bh, -1, ratio, &report);
-                sub_src[subpos] = report.energy_src;
-                sub_rec[subpos] = report.energy_rec;
-                if (z == 0) {
-                    luma_sub[subpos] = sub_src[subpos];
-                }
-                subpos++;
-            }
+            sub_src[subpos] = report.energy_src;
+            sub_rec[subpos] = report.energy_rec;
+            luma_total_energies[subpos] = report.total_energy;
+            subpos++;
         }
-        /* planes 1,2 are chroma */
-        bx = cbx;
-        by = cby;
-        brx = cbrx;
-        bry = cbry;
-        bw = cbw;
-        bh = cbh;
-        err_src[z] = MAX4(sub_src[0], sub_src[1], sub_src[2], sub_src[3]);
-        err_rec[z] = MAX4(sub_rec[0], sub_rec[1], sub_rec[2], sub_rec[3]);
+    }
+    DSV_ASSERT(subpos == 4);
+    err_src[0] = MAX4(sub_src[0], sub_src[1], sub_src[2], sub_src[3]);
+    err_rec[0] = MAX4(sub_rec[0], sub_rec[1], sub_rec[2], sub_rec[3]);
+    for (z = 1; z < 3; z++) {
+        HAAR_REPORT report;
+
+        fasthaar(hme,
+                DSV_GET_XY(sp + z, cbx, cby), sp[z].stride,
+                DSV_GET_XY(rp + z, cbrx, cbry), rp[z].stride,
+                cbw, cbh, -1, &report, z);
+
+        err_src[z] = report.energy_src;
+        err_rec[z] = report.energy_rec;
     }
 }
 
 #define N_SUBVARS (4 + 1 + 1)
+#define SUBVAR_U (4 + 0)
+#define SUBVAR_V (4 + 1)
+
 static void
-subblock_details(unsigned vars[N_SUBVARS], DSV_FRAME *src,
+subblock_details(unsigned vars[N_SUBVARS], unsigned avgs[N_SUBVARS],
+        DSV_FRAME *src,
         int bx, int by, int bw, int bh,
         int cbx, int cby, int cbw, int cbh)
 {
-    int f, g, z;
+    int f, g;
+    int subpos = 0;
     DSV_PLANE *sp;
 
     sp = src->planes;
@@ -965,26 +884,17 @@ subblock_details(unsigned vars[N_SUBVARS], DSV_FRAME *src,
     bh /= 2;
 
     memset(vars, 0, N_SUBVARS * sizeof(unsigned));
+    memset(avgs, 0, N_SUBVARS * sizeof(unsigned));
 
-    for (z = 0; z < 3; z++) {
-        uint8_t *src_d;
-        unsigned avg;
-
-        if (z == 0) {
-            int subpos = 0;
-
-            for (g = 0; g <= bh; g += (bh + !bh)) {
-                for (f = 0; f <= bw; f += (bw + !bw)) {
-                    src_d = DSV_GET_XY(&sp[z], bx, by) + (f + g * sp[z].stride);
-                    vars[subpos] = block_detail(src_d, sp[z].stride, bw, bh, &avg);
-                    subpos++;
-                }
-            }
-        } else {
-            src_d = DSV_GET_XY(&sp[z], cbx, cby);
-            vars[3 + z] = block_var(src_d, sp[z].stride, cbw, cbh, &avg);
+    for (g = 0; g <= bh; g += (bh + !bh)) {
+        for (f = 0; f <= bw; f += (bw + !bw)) {
+            vars[subpos] = fastdetail(DSV_GET_XY(sp, bx + f, by + g), sp->stride, bw, bh, &avgs[subpos]);
+            subpos++;
         }
     }
+
+    vars[4 + 0] = fastdetail(DSV_GET_XY(&sp[1], cbx, cby), sp[1].stride, cbw, cbh, &avgs[4 + 0]);
+    vars[4 + 1] = fastdetail(DSV_GET_XY(&sp[2], cbx, cby), sp[2].stride, cbw, cbh, &avgs[4 + 1]);
 }
 
 static int
@@ -1018,30 +928,26 @@ test_skip_mode(unsigned skip_block_thresh, DSV_MV *refmv, DSV_MV *mv,
         unsigned ydif, unsigned udif, unsigned vdif, unsigned yarea, unsigned carea,
         unsigned residual_energy_src[3], unsigned quant_rd)
 {
-    unsigned cth, sth = 0;
-    unsigned qs = (quant_rd >> 9);
-    unsigned lowt;
+    unsigned cth, sth;
     int temp_stab, nomotion, tshift = 0;
 
-    sth = 64;
+    sth = 48;
     if (good_enough) {
         sth += 16;
     }
     nomotion = (refmv && MV_LT(refmv, 4)) || !refmv;
     temp_stab = nomotion && MV_LT(mv, 4) && (good_enough || (refmv && DSV_MV_IS_INTRA(refmv)));
-    sth *= iisqrt(MAX(var_src, 1) * qs);
+    sth *= iisqrt(MAX(var_src, 1) * (quant_rd >> 9));
     sth += yarea * skip_block_thresh;
-    cth = (sth * carea / yarea);
+    sth = MIN(sth, (quant_rd >> (DSV_MAX_QP_BITS + 1)));
     ydif *= yarea;
     udif *= carea;
     vdif *= carea;
-    lowt = (32 - MIN(var_src / yarea, 32)) + 32;
-    qs = CLAMP(qs, lowt, 64);
-    sth = sth * qs;
-    cth = cth * qs;
-    tshift = 12 - (!!temp_stab + !!nochange) * 2;
+    tshift = 7 - (!!temp_stab + !!nochange) * 3;
     sth >>= tshift;
-    cth >>= tshift;
+    sth += (quant_rd >> 19) * var_src;
+    cth = (sth * carea / yarea);
+
     if ((residual_energy_src[0] + ydif) <= sth &&
         (residual_energy_src[1] + udif) <= cth &&
         (residual_energy_src[2] + vdif) <= cth
@@ -1056,23 +962,28 @@ test_skip_mode(unsigned skip_block_thresh, DSV_MV *refmv, DSV_MV *mv,
 
 static void
 test_subblock_intra_y(DSV_HME *hme, DSV_MV *mv,
-        DSV_PLANE *srcp, DSV_PLANE *refp,
-        unsigned detail_src, int neidif, unsigned ratio, int nochange,
-        int bw, int bh, unsigned vars[N_SUBVARS], int is_fade)
+        uint8_t *src_ptr, int src_stride, int nochange,
+        int bw, int bh,
+        unsigned vars[N_SUBVARS], unsigned avgs[N_SUBVARS],
+        unsigned inter_energy[N_SUBVARS], unsigned avgs_ref[N_SUBVARS])
 {
     int f, g, sbw, sbh, sub_id;
     unsigned err_sub = 0, err_src = 0, err_inter = 0;
     unsigned mask_src = 0, mask_sub = 0;
     unsigned dc_w[4], dc_v[4];
-    unsigned qsf; /* quant scale factor */
+    unsigned base_costs[4];
     unsigned static_factor;
     unsigned avg_quant;
+    unsigned quant_sq, qsf_denom, qp_denom;
+    int intra_possible = 0;
+    unsigned src_savings = 0, sub_savings = 0, src_savings_var = 0, sub_savings_var = 0;
     uint8_t bits[4] = {
-            DSV_MASK_INTRA00,
-            DSV_MASK_INTRA01,
-            DSV_MASK_INTRA10,
-            DSV_MASK_INTRA11,
+        DSV_MASK_INTRA00,
+        DSV_MASK_INTRA01,
+        DSV_MASK_INTRA10,
+        DSV_MASK_INTRA11,
     };
+
     avg_quant = hme->avg_quant;
     sbw = bw / 2;
     sbh = bh / 2;
@@ -1080,203 +991,243 @@ test_subblock_intra_y(DSV_HME *hme, DSV_MV *mv,
         return;
     }
 
-    /* increase detail bias proportionally to how similar the MV was to its neighbors */
-    detail_src += detail_src / (neidif + 1);
+    qsf_denom = 4 * bw * bh;
+    qp_denom = (SQR(avg_quant) >> DSV_MAX_QP_BITS) + 1;
+    static_factor = ((nochange ? 8 : 2) * qsf_denom) / qp_denom;
+    quant_sq = SQR(MIN(avg_quant, 1024));
 
-    static_factor = ((nochange ? 4 : 1) * bw * bh * 8) / ((SQR(avg_quant) >> DSV_MAX_QP_BITS) + 1);
+    for (sub_id = 0; sub_id < 4; sub_id++) {
+        unsigned qsfv;
+        qsfv = (quant_sq + vars[sub_id]) / qsf_denom;
+        base_costs[sub_id] = qsfv + vars[sub_id] + static_factor;
+        if (inter_energy[sub_id] > base_costs[sub_id]) {
+            intra_possible = 1;
+        }
+    }
+
+    if (!intra_possible) {
+        return;
+    }
 
     sub_id = 0;
-    for (g = 0; g <= sbh; g += (sbh + !sbh)) {
-        for (f = 0; f <= sbw; f += (sbw + !sbw)) {
-            uint8_t *src_d, *mvr_d;
-            unsigned avg_src, avg_sub, local_detail;
-            HAAR_REPORT inter_report, src_report, sub_report;
-            unsigned src_bias; /* bias against DC intra */
+    for (g = 0; g <= sbh; g += sbh) {
+        for (f = 0; f <= sbw; f += sbw) {
+            unsigned avg_src, avg_sub;
+            HAAR_REPORT src_report, sub_report;
+            unsigned src_bias;
+            unsigned src_cost, sub_cost;
             int sub_better, src_better;
 
-            src_d = srcp->data + (f + g * srcp->stride);
-            mvr_d = refp->data + (f + g * refp->stride);
+            src_bias = SQR(MIN(vars[sub_id] + 64, 65535)) / qp_denom;
+            avg_src = avgs[sub_id];
+            avg_sub = avgs_ref[sub_id];
 
-            avg_src = block_avg(src_d, srcp->stride, sbw, sbh);
-            avg_sub = block_avg(mvr_d, refp->stride, sbw, sbh);
+            err_inter += inter_energy[sub_id];
 
-            haar_energy(hme, src_d, srcp->stride, mvr_d, refp->stride, /* inter test */
-                          sbw, sbh, -1, ratio, &inter_report);
-            err_inter += inter_report.total_energy;
+            fasthaar(hme, src_ptr + f + g * src_stride, src_stride, NULL, 0, sbw, sbh, avg_src, &src_report, 0);
 
-            local_detail = vars[sub_id];
+            if (avg_src == avg_sub) {
+                sub_report = src_report;
+            } else {
+                DSV_SBC old_dc, new_dc;
+                int ac_src, ac_rec;
+                /* (relatively accurately) reproduce DC energy shift caused by different DC prediction instead of recomputing Haar energy */
+                new_dc = src_report.signed_dc + ((int) avg_src - (int) avg_sub) * (sbw * sbh);
+                sub_report.signed_dc = new_dc;
 
-            qsf = (SQR(MIN(avg_quant, 1024)) + local_detail) / (4 * bw * bh);
+                old_dc = abs(src_report.signed_dc);
+                new_dc = abs(new_dc);
 
-            src_bias = (SQR(MIN(local_detail + 64, 65535)) / MAX(SQR(avg_quant) >> DSV_MAX_QP_BITS, 1));
-            haar_energy(hme, src_d, srcp->stride, NULL, 0, /* intra test */
-                         sbw, sbh, avg_src, 0, &src_report);
+                ac_src = (int) src_report.energy_src - old_dc;
+                ac_rec = (int) src_report.energy_rec - old_dc;
+
+                sub_report.energy_src = ac_src + new_dc;
+                sub_report.energy_rec = ac_rec + new_dc;
+                sub_report.total_energy_dc = 2 * new_dc;
+                sub_report.total_energy_ac = src_report.total_energy_ac;
+                sub_report.total_energy = src_report.total_energy - src_report.total_energy_dc + sub_report.total_energy_dc;
+            }
             src_report.total_energy += src_bias;
-            haar_energy(hme, src_d, srcp->stride, NULL, 0, /* intra test */
-                         sbw, sbh, avg_sub, 0, &sub_report);
-
-            /* add block detail to expression to bias intra decision towards less detailed blocks */
-            src_better = (src_report.total_energy + qsf + local_detail + static_factor) < inter_report.total_energy;
-            sub_better = (sub_report.total_energy + qsf + local_detail + static_factor) < inter_report.total_energy;
+            src_cost = src_report.total_energy + base_costs[sub_id];
+            sub_cost = sub_report.total_energy + base_costs[sub_id];
+            src_better = src_cost < inter_energy[sub_id];
+            sub_better = sub_cost < inter_energy[sub_id];
             if (src_better) {
                 mask_src |= bits[sub_id];
+                src_savings += inter_energy[sub_id] - src_cost;
+                src_savings_var += vars[sub_id];
             }
             if (sub_better) {
                 mask_sub |= bits[sub_id];
+                sub_savings += inter_energy[sub_id] - sub_cost;
+                sub_savings_var += vars[sub_id];
             }
+
             err_src += src_report.total_energy;
             err_sub += sub_report.total_energy;
             dc_w[sub_id] = src_report.total_energy;
             dc_v[sub_id] = avg_src;
+
             sub_id++;
         }
     }
 
     if (mask_src || mask_sub) {
-        int sub_better, src_better;
+        int src_worthwhile, sub_worthwhile;
         unsigned minvar = MIN4(vars[0], vars[1], vars[2], vars[3]);
-        sub_better = (err_sub + minvar + static_factor) < 2 * err_inter;
-        src_better = (err_src + minvar + static_factor) < 2 * err_inter;
+        src_savings = MIN(src_savings, 32768);
+        sub_savings = MIN(sub_savings, 32768);
+        src_worthwhile = (4 * src_savings) > (src_savings_var + (quant_sq >> 9));
+        sub_worthwhile = (4 * sub_savings) > (sub_savings_var + (quant_sq >> 9));
+        if ((src_worthwhile && mask_src) || (sub_worthwhile && mask_sub)) {
+            int sub_better = (err_sub + minvar + static_factor) < 2 * err_inter;
+            int src_better = (err_src + minvar + static_factor) < 2 * err_inter;
 
-        if (sub_better || src_better) {
-            if (src_better && (err_src < 2 * err_sub)) {
-                unsigned best_dc;
-                unsigned i, w, dc_tot = 0;
-                best_dc = 0;
-                for (i = 0; i < 4; i++) {
-                    w = MAX(dc_w[i], 1);
-                    w = ((1 << 19) / w);  /* inverse weights */
-                    dc_tot += w;
-                    best_dc += w * dc_v[i];
+            if (sub_better || src_better) {
+                if (src_better && (err_src < 2 * err_sub)) {
+                    unsigned best_dc = 0;
+                    unsigned i, w, dc_tot = 0;
+                    for (i = 0; i < 4; i++) {
+                        w = MAX(dc_w[i], 1);
+                        w = ((1 << 19) / w);  /* inverse weights */
+                        dc_tot += w;
+                        best_dc += w * dc_v[i];
+                    }
+                    best_dc /= dc_tot;
+
+                    DSV_ASSERT(best_dc <= 255);
+                    mv->submask = mask_src;
+                    mv->dc = best_dc | DSV_SRC_DC_PRED;
+                } else if (sub_better) {
+                    mv->submask = mask_sub;
+                    mv->dc = 0;
                 }
-                best_dc /= dc_tot;
-
-                DSV_ASSERT(best_dc >= 0 && best_dc <= 255);
-                /* if fading, then do all intra so that a fade is actually performed
-                 * instead of having one or two subblocks a different color
-                 */
-                mv->submask = is_fade ? DSV_MASK_ALL_INTRA : mask_src;
-                mv->dc = best_dc | DSV_SRC_DC_PRED;
-            } else if (sub_better) {
-                mv->submask = is_fade ? DSV_MASK_ALL_INTRA : mask_sub;
-                mv->dc = 0;
-            }
-            if (mv->submask) {
-                DSV_MV_SET_INTRA(mv, 1);
+                if (mv->submask) {
+                    DSV_MV_SET_INTRA(mv, 1);
+                }
             }
         }
-    }
-}
-
-static void
-test_subblock_intra_c(
-        DSV_PARAMS *params, DSV_MV *refmv, DSV_MV *mv, unsigned residual_energy[3],
-        int bw, int bh, unsigned luma_err, unsigned detail_src, int nochange, unsigned quant)
-{
-    unsigned add, cerr;
-    if (params->effort < 6) {
-        return;
-    }
-    if (refmv && MV_LT(mv, 4) && MV_LT(refmv, 4) && DSV_MV_IS_INTRA(refmv)) {
-        return;
-    }
-    if (residual_energy[0] < ((quant >> (DSV_MAX_QP_BITS - 3)) * detail_src / 32)) {
-        return;
-    }
-
-    add = (MV_MAG(mv) + 1) * luma_err;
-    if (nochange) {
-        add *= 4;
-    }
-    add /= bw * bh;
-    cerr = SQR((residual_energy[1] + residual_energy[2])) * 32 / (MAX(quant, SQR(256)) + luma_err);
-    if (cerr > MAX(add, 32)) {
-        mv->submask = DSV_MASK_ALL_INTRA;
-        DSV_MV_SET_INTRA(mv, 1);
     }
 }
 
 #define NNEIGH 9
 static void
-get_neighbors(DSV_MV *vecs, DSV_PARAMS *p, int x, int y, int step, DSV_MV *n, int isref)
+set_neighbor(DSV_MV *mv, DSV_MV *vecs, int x, int y, int nbx, int nby)
 {
-    int i;
+    mv->u.all = 0;
+
+    if ((unsigned) x >= (unsigned) nbx ||
+        (unsigned) y >= (unsigned) nby) {
+        return;
+    }
+    *mv = vecs[x + y * nbx];
+}
+
+static void
+get_neighbors(DSV_MV *vecs, DSV_HME *hme, int x, int y, int step, DSV_MV *n, int isref)
+{
+    int i, nbx, nby;
+    DSV_PARAMS *curp;
+
+    curp = hme->params;
 
     for (i = 0; i < NNEIGH; i++) {
         n[i].u.all = 0;
     }
     if (isref) {
-        n[0] = vecs[y * p->nblocks_h + x]; /* zero */
-        if (x < (p->nblocks_h - step)) { /* right */
-            n[1] = vecs[y * p->nblocks_h + (x + step)];
-        }
-        if (x >= step && y < (p->nblocks_v - step)) { /* bottom-left */
-            n[2] = vecs[(y + step) * p->nblocks_h + (x - step)];
-        }
-        if (y < (p->nblocks_v - step)) { /* bottom */
-            n[3] = vecs[(y + step) * p->nblocks_h + x];
-        }
-        if (x < (p->nblocks_h - step) && y < (p->nblocks_v - step)) { /* bottom-right */
-            n[4] = vecs[(y + step) * p->nblocks_h + (x + step)];
-        }
+        DSV_PARAMS *refp;
+        int refx, refy;
+
+        refp = hme->ref_params;
+        dsv_get_refmv_coords(refp, curp, x, y, &refx, &refy);
+        x = refx;
+        y = refy;
+        nbx = refp->nblocks_h;
+        nby = refp->nblocks_v;
     } else {
-        if (x >= (2 * step)) { /* left-1 */
-            n[0] = vecs[y * p->nblocks_h + (x - (2 * step))];
-        }
-        if (y >= (2 * step)) { /* top-1 */
-            n[1] = vecs[(y - (2 * step)) * p->nblocks_h + x];
-        }
-        if (x >= (2 * step) && y >= step) { /* top-left-1 */
-            n[2] = vecs[(y - step) * p->nblocks_h + (x - (2 * step))];
-        }
-        if (x < (p->nblocks_h - step) && y >= (2 * step)) { /* top-right -1 */
-            n[3] = vecs[(y - (2 * step)) * p->nblocks_h + (x + step)];
-        }
-        if (x < (p->nblocks_h - (2 * step)) && y >= step) { /* top-right +1 */
-            n[4] = vecs[(y - step) * p->nblocks_h + (x + (2 * step))];
-        }
+        nbx = curp->nblocks_h;
+        nby = curp->nblocks_v;
     }
-    if (x >= step) { /* left */
-        n[5] = vecs[y * p->nblocks_h + (x - step)];
+    if ((unsigned) x >= (unsigned) nbx ||
+        (unsigned) y >= (unsigned) nby) {
+        return;
     }
-    if (y >= step) { /* top */
-        n[6] = vecs[(y - step) * p->nblocks_h + x];
+
+    if (isref) {
+        /* simple box around x,y */
+        set_neighbor(&n[0], vecs, x, y, nbx, nby);
+        set_neighbor(&n[1], vecs, x + step, y, nbx, nby);
+        set_neighbor(&n[2], vecs, x - step, y + step, nbx, nby);
+        set_neighbor(&n[3], vecs, x, y + step, nbx, nby);
+        set_neighbor(&n[4], vecs, x + step, y + step, nbx, nby);
+    } else {
+        /* only use left/up neighbors */
+        set_neighbor(&n[0], vecs, x - 2 * step, y, nbx, nby);
+        set_neighbor(&n[1], vecs, x, y - 2 * step, nbx, nby);
+        set_neighbor(&n[2], vecs, x - 2 * step, y - step, nbx, nby);
+        set_neighbor(&n[3], vecs, x + step, y - 2 * step, nbx, nby);
+        set_neighbor(&n[4], vecs, x + 2 * step, y - step, nbx, nby);
     }
-    if (x >= step && y >= step) { /* top-left */
-        n[7] = vecs[(y - step) * p->nblocks_h + (x - step)];
-    }
-    if (x < (p->nblocks_h - step) && y >= step) { /* top-right */
-        n[8] = vecs[(y - step) * p->nblocks_h + (x + step)];
-    }
+
+    set_neighbor(&n[5], vecs, x - step, y, nbx, nby);
+    set_neighbor(&n[6], vecs, x, y - step, nbx, nby);
+    set_neighbor(&n[7], vecs, x - step, y - step, nbx, nby);
+    set_neighbor(&n[8], vecs, x + step, y - step, nbx, nby);
 }
 
 static int
-calc_zero_bias(DSV_MV *mvf, DSV_MV *refmv, int i, int j, DSV_PARAMS *params, int qthresh)
+calc_zero_bias(int has_ref, DSV_MV nei[NNEIGH], DSV_MV neiref[NNEIGH], int qthresh)
 {
     /* correlate local motion for jitter suppression */
-    DSV_MV nei[NNEIGH];
-    DSV_MV neiref[NNEIGH];
     int ne, nz = 0;
     int zero_bias = 0;
 
     if (qthresh == 0) {
         return 0;
     }
-    get_neighbors(mvf, params, i, j, 1, nei, 0);
-    if (refmv) {
-        get_neighbors(refmv, params, i, j, 1, neiref, 1);
-    }
+
     for (ne = 0; ne < NNEIGH; ne++) {
         if (nei[ne].u.all == 0) {
             nz += 1;
         }
-        if (refmv && neiref[ne].u.all == 0) {
+        if (has_ref && neiref[ne].u.all == 0) {
             nz += ((ne == 0) ? 2 : 1);
         }
     }
-    zero_bias = nz * qthresh / (2 * (NNEIGH - 1));
-    zero_bias = SQR(zero_bias) / qthresh;
+    zero_bias = nz * qthresh / (4 * (NNEIGH - 1));
     return MAX(zero_bias, 0);
+}
+
+#define MV_NOT_CACHED 0
+
+#define MV_HASH(x, y) ((DSV_S2U(x) + 17 * DSV_S2U(y)) & (DSV_MV_CACHE_SIZE - 1))
+
+static void
+clear_mv_cache(DSV_HME *hme)
+{
+    int b;
+    for (b = 0; b < DSV_MV_CACHE_SIZE; b++) {
+        hme->mv_cache.score[b] = MV_NOT_CACHED;
+    }
+}
+
+static void
+put_mv_cache(DSV_HME *hme, int x, int y, unsigned score)
+{
+    uint32_t i = MV_HASH(x, y);
+    hme->mv_cache.x[i] = x;
+    hme->mv_cache.y[i] = y;
+    hme->mv_cache.score[i] = score ? score : 1; /* avoid zero (aka MV_NOT_CACHED) */
+}
+
+static unsigned
+get_mv_cache(DSV_HME *hme, int x, int y)
+{
+    uint32_t i = MV_HASH(x, y);
+    if (hme->mv_cache.x[i] == x && hme->mv_cache.y[i] == y) {
+        return hme->mv_cache.score[i];
+    }
+    return MV_NOT_CACHED;
 }
 
 static unsigned
@@ -1288,21 +1239,23 @@ subpixel_ME(
         DSV_FRAME *src, DSV_FRAME *ref,
         int i, int j,
         unsigned best, unsigned var_src, unsigned qthresh,
-        int bx, int by, int bw, int bh, PSY_COEFS *psy)
+        int bx, int by, int bw, int bh,
+        int has_ref, DSV_MV nei[NNEIGH], DSV_MV neiref[NNEIGH], PSY_COEFS *psy)
 {
-    uint8_t tmpq[(4 + QP_STRIDE) * (4 + QP_STRIDE)];
+    uint8_t halfpel[SQR(HP_BUF_STRIDE)];
+    uint8_t qpelref[SQR(SP_SAD_SZ)];
     static READONLY int dx[4] = { 1, -1, 0,  0 };
     static READONLY int dy[4] = { 0,  0, 1, -1 };
-    DSV_PLANE srcp, refp, srcsp, refsp;
     int xx, yy, n;
     unsigned score, quad[4];
-    uint8_t *imq;
     unsigned yarea, ms1, ms2;
     int pri[2], sec[2], diag[2], bestv[2];
     int *testv[3];
     int area_ratio, iarea_ratio;
     DSV_PARAMS *params = hme->params;
     int zero_bias = 0;
+    uint8_t *src_sp;
+    int srcstride;
 
     mv->u.mv.x = 0; /* set default result as full pel */
     mv->u.mv.y = 0;
@@ -1312,7 +1265,7 @@ subpixel_ME(
     }
 
     if (fpelx == 0 && fpely == 0) {
-        zero_bias = calc_zero_bias(mvf, hme->ref_mvf, i, j, params, qthresh);
+        zero_bias = calc_zero_bias(has_ref, nei, neiref, qthresh);
         if ((unsigned) zero_bias >= best) {
             return best;
         }
@@ -1322,33 +1275,42 @@ subpixel_ME(
     testv[1] = sec;
     testv[2] = diag;
     yarea = bw * bh;
-    dsv_plane_xy(src, &srcp, 0, bx, by);
-    dsv_plane_xy(ref, &refp, 0, bx + fpelx, by + fpely);
-
-    for (n = 0; n < 4; n++) {
-        quad[n] = fastmetr(srcp.data, srcp.stride,
-                DSV_GET_XY(&refp, dx[n], dy[n]), refp.stride, bw, bh, psy);
-    }
 
     /* scale down to match area */
     area_ratio = 8 * (SP_SAD_SZ * SP_SAD_SZ) / yarea;
     iarea_ratio = 8 * yarea / (SP_SAD_SZ * SP_SAD_SZ);
     best = best * area_ratio >> 3;
 
+    for (n = 0; n < 4; n++) {
+        int vx, vy;
+
+        vx = bx + fpelx + dx[n];
+        vy = by + fpely + dy[n];
+        quad[n] = get_mv_cache(hme, vx, vy);
+        if (quad[n] == MV_NOT_CACHED) {
+            quad[n] = fastmetr(
+                    DSV_GET_XY(src->planes + 0, bx, by), src->planes[0].stride,
+                    DSV_GET_XY(ref->planes + 0, vx, vy), ref->planes[0].stride, bw, bh, psy);
+            put_mv_cache(hme, vx, vy, quad[n]);
+        }
+    }
+
     xx = bx + ((bw >> 1) - ((SP_SAD_SZ + 1) / 2));
     yy = by + ((bh >> 1) - ((SP_SAD_SZ + 1) / 2));
-    dsv_plane_xy(src, &srcsp, 0, xx, yy);
-    dsv_plane_xy(ref, &refsp, 0,
-            xx + fpelx - 1, /* offset by 1 in x and y so */
-            yy + fpely - 1);/* we can do negative hpel */
-    /* interpolate into half-pel then into quarter-pel */
-    subpel4x(tmpq, refsp.data, refsp.stride);
+    src_sp = DSV_GET_XY(src->planes + 0, xx, yy);
+    srcstride = src->planes[0].stride;
+    /* interpolate into half-pel */
+    /* offset by 1 in x and y so we can do negative hpel */
+    subpel2x(halfpel, DSV_GET_XY(ref->planes + 0,
+            xx + fpelx - 1,
+            yy + fpely - 1), ref->planes[0].stride);
+
 #define SETVXY(v, x, y) v[0] = x; v[1] = y
 #define SETVV(v, n) v[0] = n[0]; v[1] = n[1]
 
-    SETVXY(bestv, 0, 0);
-    SETVXY(pri,  0, -1);
-    SETVXY(sec, -1,  0);
+    SETVXY(bestv, 0,  0);
+    SETVXY(pri,   0, -1);
+    SETVXY(sec,  -1,  0);
 
     ms1 = quad[1];
     ms2 = quad[3];
@@ -1370,11 +1332,9 @@ subpixel_ME(
 
     SETVXY(diag, pri[0] + sec[0], pri[1] + sec[1]);
 
-    imq = tmpq + QP_OFFSET(1, 1);
-
     for (n = 0; n <= 6; n++) {
-        int evx, evy, t[2];
-        unsigned qpbias = 0;
+        int t[2];
+        unsigned mvscore, spbias = 0;
         int qpel;
 
         if (n == 6) {
@@ -1386,27 +1346,33 @@ subpixel_ME(
             t[1] = testv[n >> 1][1] * (1 << hpel);
         }
         qpel = (t[0] | t[1]) & 1;
+
         if (qpel && params->effort < 8) { /* skip qpel at low effort */
             continue;
         }
-        score = qpsad(srcsp.data, srcsp.stride, imq + t[0] + t[1] * QP_STRIDE, psy);
+        /* bias against/for subpel depending on source detail */
+        if (!hme->params->lossless) {
+            spbias = (var_src * ((((fpelx == 0 && fpely == 0)) ? 8 : 1) + !(t[0] & t[1] & 2)) / 512);
+        }
+        mvscore = mv_cost(mvf, params, i, j,
+                MK_MV_COMP(fpelx, 0, t[0]),
+                MK_MV_COMP(fpely, 0, t[1]), hme->avg_quant);
+        if ((spbias + mvscore) >= best) {
+            continue; /* no point in trying since the bias will make the comparison fail */
+        }
+        bilinear_qpel(qpelref, halfpel, t[0], t[1]);
+        score = metr_sp(src_sp, srcstride, qpelref, psy);
+        score += mvscore;
 
-        evx = MK_MV_COMP(fpelx, 0, t[0]);
-        evy = MK_MV_COMP(fpely, 0, t[1]);
-        score += mv_cost(mvf, params, i, j, evx, evy, hme->avg_quant, 0);
-        qpbias = (var_src * ((t[0] & 1) + (t[1] & 1) + 1) / 128); /* bias against qpel depending on source detail */
-
-        if (best > score + qpbias) {
+        if (best > score + spbias) {
             best = score;
             SETVV(bestv, t);
         }
     }
     mv->u.mv.x = bestv[0];
     mv->u.mv.y = bestv[1];
-    best = best * iarea_ratio >> 3;
-
     /* add bias back so it doesn't influence error analysis */
-    return best + zero_bias;
+    return (best * iarea_ratio >> 3) + zero_bias;
 }
 
 static int
@@ -1432,8 +1398,8 @@ remove_dupes(DSV_MV **list, int n)
 #define ADD_MV_XY(list, vx, vy)               \
 do {                                          \
     DSV_MV tmv;                               \
-    tmv.u.mv.x = vx * 4;                      \
-    tmv.u.mv.y = vy * 4;                      \
+    tmv.u.mv.x = (vx) * 4;                    \
+    tmv.u.mv.y = (vy) * 4;                    \
     n = add_mv_to_list(hme, list, n, &tmv);   \
 } while(0)
 
@@ -1447,50 +1413,26 @@ add_mv_to_list(DSV_HME *hme, DSV_MV **list, int n, DSV_MV *mv)
 }
 
 static int
-add_spatial_predictions(int level, int i, int j, int n, DSV_MV **list,
-        DSV_PARAMS *p, DSV_MV *mvf, DSV_HME *hme)
+add_neighbors(int n, DSV_MV **list, DSV_MV nei[NNEIGH], DSV_HME *hme)
 {
-    int ne, step;
-    DSV_MV nei[NNEIGH];
+    int ne;
 
-    step = 1 << level;
-    if (level == 0) {
-        DSV_MV tmv;
-        int px, py;
-
-        dsv_movec_pred(mvf, p, i, j, &px, &py);
-        tmv.u.mv.x = px;
-        tmv.u.mv.y = py;
-        n = add_mv_to_list(hme, list, n, &tmv);
-    }
-
-    get_neighbors(mvf, p, i, j, step, nei, 0);
     for (ne = 0; ne < NNEIGH; ne++) {
         n = add_mv_to_list(hme, list, n, &nei[ne]);
     }
     return n;
 }
 
-/* add spatially and temporally predicted candidates */
 static int
-add_temporal_predictions(int level, int i, int j, int n, DSV_MV **list,
-        DSV_PARAMS *p, DSV_HME *hme)
+add_spatial_prediction(int i, int j, int n, DSV_MV **list, DSV_MV *mvf, DSV_HME *hme)
 {
-    DSV_MV *ref_mvf;
-    int step;
+    DSV_MV tmv;
+    int px, py;
 
-    step = 1 << level;
-    ref_mvf = hme->ref_mvf;
-    if (ref_mvf != NULL) { /* if we have access to the previous frame's MVs */
-        DSV_MV nei[NNEIGH];
-        int ne;
-
-        get_neighbors(ref_mvf, p, i, j, step, nei, 1);
-        for (ne = 0; ne < NNEIGH; ne++) {
-            n = add_mv_to_list(hme, list, n, &nei[ne]);
-        }
-    }
-    return n;
+    dsv_movec_pred(mvf, hme->params, i, j, &px, &py);
+    tmv.u.mv.x = px;
+    tmv.u.mv.y = py;
+    return add_mv_to_list(hme, list, n, &tmv);
 }
 
 /* prune vectors that don't conform with the rest and take the new list's average */
@@ -1505,7 +1447,7 @@ find_inliers(DSV_MV **list, DSV_MV **newl, int n, int *ax, int *ay)
     if (n == 0) {
         return 0;
     }
-    if (n >= 16) {
+    if (n > 16) {
         DSV_ASSERT(0);
         return 0;
     }
@@ -1524,11 +1466,11 @@ find_inliers(DSV_MV **list, DSV_MV **newl, int n, int *ax, int *ay)
     avgy = 0;
     for (i = 0; i < n; i++) {
         if (dist[i] <= thresh) {
-          avgx += list[i]->u.mv.x;
-          avgy += list[i]->u.mv.y;
-          newl[nin] = list[i];
-          nin++;
-      }
+            avgx += list[i]->u.mv.x;
+            avgy += list[i]->u.mv.y;
+            newl[nin] = list[i];
+            nin++;
+        }
     }
     if (nin == 0) {
         return 0;
@@ -1541,116 +1483,87 @@ find_inliers(DSV_MV **list, DSV_MV **newl, int n, int *ax, int *ay)
 static int
 refine_best_fpel_cand(DSV_HME *hme, int level, int i, int j,
        /* both input and output: */ int *bestx, int *besty, unsigned *best,
-        unsigned good_enough_thresh,
-        DSV_PLANE *src_block,
+        unsigned good_enough_thresh, unsigned minthresh,
+        uint8_t *src_ptr, int src_stride,
         int bx, int by, int bw, int bh, PSY_COEFS *psy,
         int cbx, int cby, int cbw, int cbh)
 {
     int k, tvx, tvy, step;
-    unsigned score, metr[4];
-    DSV_FRAME *ref;
+    DSV_FRAME *src, *ref;
     DSV_PLANE *rp;
-
     step = 1 << level;
+    src = hme->src[level];
     ref = hme->ref[level];
     rp = ref->planes + 0;
 
-    metr[0] = metr[1] = metr[2] = metr[3] = UINT_MAX;
+    while (1) {
+        unsigned score;
+        int found_new_best = 0;
 
-retry:
-    for (k = 0; k < (N_SEARCH_PTS / 2 + 1); k++) {
-        tvx = *bestx + rectx[k];
-        tvy = *besty + recty[k];
+        for (k = 0; k < (N_SEARCH_PTS / 2 + 1); k++) {
+            int pvx, pvy;
 
-        if (invalid_block(ref, bx + tvx, by + tvy, bw, bh, 0)) {
-            continue;
-        }
+            tvx = *bestx + rectx[k]; /* relative (to the block) vector */
+            tvy = *besty + recty[k];
+            pvx = bx + tvx; /* 'picture' space vector */
+            pvy = by + tvy;
 
-        score = hier_metr(level, src_block->data, src_block->stride,
-                DSV_GET_XY(rp, bx + tvx, by + tvy), rp->stride, bw, bh, psy);
-        if (hme->enc->do_chroma_me && level != 0 && cbw && cbh) {
-            int cpl, hs, vs;
-            int cbmx, cbmy;
-            unsigned cscore = 0;
-            hs = DSV_FORMAT_H_SHIFT(hme->params->vidmeta->subsamp);
-            vs = DSV_FORMAT_V_SHIFT(hme->params->vidmeta->subsamp);
-            cbmx = cbx + DSV_SAR(tvx, hs);
-            cbmy = cby + DSV_SAR(tvy, vs);
-            for (cpl = 1; cpl <= 2; cpl++) {
-                DSV_PLANE srccr;
-                dsv_plane_xy(hme->src[level], &srccr, cpl, cbx, cby);
-                cscore += hier_metr(level, srccr.data, srccr.stride,
-                        DSV_GET_XY(ref->planes + cpl, cbmx, cbmy),
-                        (ref->planes + cpl)->stride, cbw, cbh, &chroma_me_psy);
+            if (invalid_block(ref, pvx, pvy, bw, bh, 0)) {
+                continue;
             }
-            BLEND_SCORES(score, cscore);
-        }
 
-        if (k >= 1 && k <= 4) {
-            metr[k - 1] = score;
-        }
-        if (DO_GOOD_ENOUGH && level == 0 && (!tvx && !tvy) && score <= good_enough_thresh) {
-            *bestx = tvx;
-            *besty = tvy;
-            *best = score;
-            return 1;
-        }
-        score += mv_cost(hme->mvf[level], hme->params, i, j,
-                MK_MV_COMP(tvx * step, 0, 0),
-                MK_MV_COMP(tvy * step, 0, 0), hme->avg_quant, level);
-        if (*best > score) {
-            *best = score;
-            *bestx = tvx;
-            *besty = tvy;
-            goto retry;
-        }
-    }
+            score = get_mv_cache(hme, pvx, pvy);
+            if (score == MV_NOT_CACHED) {
+                score = fastmetr(src_ptr, src_stride,
+                        DSV_GET_XY(rp, pvx, pvy), rp->stride, bw, bh, psy);
+                if (hme->enc->do_chroma_me && level != 0) {
+                    int cpl, hs, vs;
+                    int cbmx, cbmy;
+                    unsigned cscore = 0;
+                    hs = DSV_FORMAT_H_SHIFT(hme->params->vidmeta->subsamp);
+                    vs = DSV_FORMAT_V_SHIFT(hme->params->vidmeta->subsamp);
+                    cbmx = cbx + DSV_SAR(tvx, hs);
+                    cbmy = cby + DSV_SAR(tvy, vs);
+                    for (cpl = 1; cpl <= 2; cpl++) {
+                        cscore += fastmetr(
+                                DSV_GET_XY(src->planes + cpl, cbx, cby),
+                                (src->planes + cpl)->stride,
+                                DSV_GET_XY(ref->planes + cpl, cbmx, cbmy),
+                                (ref->planes + cpl)->stride, cbw, cbh, &chroma_me_psy);
+                    }
+                    BLEND_SCORES(score, cscore);
+                }
 
-    /* diagonal check */
-    tvx = *bestx + rectx[(metr[0] <= metr[1]) ? 1 : 2];
-    tvy = *besty + recty[(metr[2] <= metr[3]) ? 3 : 4];
-
-    if (invalid_block(ref, bx + tvx, by + tvy, bw, bh, 0)) {
-        return 0;
-    }
-    score = hier_metr(level, src_block->data, src_block->stride,
-            DSV_GET_XY(rp, bx + tvx, by + tvy), rp->stride, bw, bh, psy);
-    if (hme->enc->do_chroma_me && level != 0 && cbw && cbh) {
-        int cpl, hs, vs;
-        int cbmx, cbmy;
-        unsigned cscore = 0;
-        hs = DSV_FORMAT_H_SHIFT(hme->params->vidmeta->subsamp);
-        vs = DSV_FORMAT_V_SHIFT(hme->params->vidmeta->subsamp);
-        cbmx = cbx + DSV_SAR(tvx, hs);
-        cbmy = cby + DSV_SAR(tvy, vs);
-        for (cpl = 1; cpl <= 2; cpl++) {
-            DSV_PLANE srccr;
-            dsv_plane_xy(hme->src[level], &srccr, cpl, cbx, cby);
-            cscore += hier_metr(level, srccr.data, srccr.stride,
-                    DSV_GET_XY(ref->planes + cpl, cbmx, cbmy),
-                    (ref->planes + cpl)->stride, cbw, cbh, &chroma_me_psy);
+                put_mv_cache(hme, pvx, pvy, score);
+            }
+            /* good enough */
+            if (level == 0 && (!tvx && !tvy) && (score <= good_enough_thresh || score <= minthresh)) {
+                *bestx = tvx;
+                *besty = tvy;
+                *best = score;
+                return (score <= good_enough_thresh);
+            }
+            score += mv_cost(hme->mvf[level], hme->params, i, j,
+                    MK_MV_COMP(tvx * step, 0, 0),
+                    MK_MV_COMP(tvy * step, 0, 0), hme->avg_quant);
+            if (*best > score) {
+                *best = score;
+                *bestx = tvx;
+                *besty = tvy;
+                found_new_best = 1;
+                break;
+            }
         }
-        BLEND_SCORES(score, cscore);
-    }
-    score += mv_cost(hme->mvf[level], hme->params, i, j,
-            MK_MV_COMP(tvx * step, 0, 0),
-            MK_MV_COMP(tvy * step, 0, 0), hme->avg_quant, level);
-    if (*best > score) {
-        unsigned obest = *best;
-        *best = score;
-        *bestx = tvx;
-        *besty = tvy;
-        if ((obest - (obest >> 2)) > score){
-            goto retry;
+        if (!found_new_best) {
+            return 0;
         }
     }
-    return 0;
 }
 
 typedef struct {
-    unsigned total_err, n_in_avg;
+    unsigned total_err, n_in_avg, n_active;
     int nintra, ndiff, num_eligible_blocks;
-    int total_ivar, total_var;
+    int total_ivar, total_var, total_active_var;
 } HME_FRAME_STATS;
 
 /* mode decision + block metric gathering
@@ -1659,72 +1572,58 @@ typedef struct {
  * ref = reconstructed ref frame block at full-pel motion (x, y)
  */
 static int
-mode_decision(DSV_HME *hme, DSV_PLANE *srcp, DSV_PLANE *refp,
+mode_decision(DSV_HME *hme, uint8_t *src_ptr, int src_stride,
         DSV_MV *mv, int level,
-        int bx, int by, int bw, int bh, int cbx, int cby, int cbw, int cbh,
-        unsigned best, unsigned best_fp, unsigned yarea,
+        int bx, int by, int bw, int bh,
+        int cbx, int cby, int cbmx, int cbmy, int cbw, int cbh,
+        unsigned best,
         unsigned avg_src, unsigned var_src,
         unsigned avg_ref, unsigned var_ref,
-        int fpelx, int fpely, int neidif,
-        unsigned vars[N_SUBVARS],
+        int picvx, int picvy,
+        unsigned vars[N_SUBVARS], unsigned avgs[N_SUBVARS],
+        unsigned avgs_ref[N_SUBVARS],
         int good_enough, int i, int j, int nxb, int nyb,
-        unsigned quant_rd, PSY_COEFS *psy)
+        unsigned quant_rd)
 {
-    unsigned carea;
-    int cbmx, cbmy;
-    unsigned ratio = 1 << 5; /* ratio of subpel_min_err / fullpel_min_err */
+    unsigned yarea, carea;
     DSV_MV *refmv = NULL;
     unsigned residual_energy_src[3];
     unsigned residual_energy_rec[3];
+    unsigned luma_total_energies[4];
     unsigned luma_sub[4];
     int nochange, doskip;
     uint8_t *sb_facs = hme->enc->sb_facs + (i * 2) + (j * 2) * nxb * 2;
     unsigned doskipthresh = ((1 << 30) / (SQR(hme->avg_quant) + 1));
     DSV_FRAME *src, *ref;
-    DSV_PLANE *sp, *rp;
 
     src = hme->src[level];
     ref = hme->ref[level];
 
-    sp = src->planes + 0;
-    rp = ref->planes + 0;
+    refmv = dsv_get_refmv(hme->ref_mvf, hme->ref_params, hme->params, i, j);
 
-    if (hme->ref_mvf != NULL) {
-        refmv = &hme->ref_mvf[i + j * nxb];
-    }
-    if (DSV_IS_SUBPEL(mv)) {
-        ratio = (best << 5) / (best_fp + !best_fp);
-    }
-
-    cbmx = cbx + DSV_SAR(fpelx, DSV_FORMAT_H_SHIFT(hme->params->vidmeta->subsamp));
-    cbmy = cby + DSV_SAR(fpely, DSV_FORMAT_V_SHIFT(hme->params->vidmeta->subsamp));
+    yarea = bw * bh;
     carea = cbw * cbh;
 
     DSV_MV_SET_SIMCMPLX(mv, 0);
 
-    yuv_residual_energy(hme, residual_energy_src, residual_energy_rec, luma_sub, src, ref,
-            bx, by, bx + fpelx, by + fpely, bw, bh,
-            cbx, cby, cbmx, cbmy, cbw, cbh, ratio);
+    yuv_residual_energy(hme, residual_energy_src, residual_energy_rec,
+            luma_total_energies, luma_sub, src, ref,
+            bx, by, picvx, picvy, bw, bh,
+            cbx, cby, cbmx, cbmy, cbw, cbh);
 
     calc_sb_facs(sb_facs, nxb, vars, luma_sub, yarea);
 
-    /* test skip mode */
-    nochange = !hme->enc->changemap[i + j * nxb];
+    nochange = !hme->enc->diff_map[(i << hme->enc->curr_h_scale) + (j << hme->enc->curr_v_scale) * hme->params->max_blocks_h];
 
     doskipthresh = CLAMP(doskipthresh, 0, 256);
     doskip = (var_src >= doskipthresh || var_ref >= doskipthresh);
     if (doskip && (good_enough || mv->u.all == 0) && hme->enc->skip_block_thresh >= 0 && !hme->params->lossless) {
-        int uavg_src, vavg_src, uavg_ref, vavg_ref;
-
-        c_average(sp, cbx, cby, cbw, cbh, &uavg_src, &vavg_src);
-        c_average(rp, cbmx, cbmy, cbw, cbh, &uavg_ref, &vavg_ref);
-
         if (test_skip_mode(
                 hme->enc->skip_block_thresh, refmv, mv,
                 var_src, nochange, good_enough,
-                SQR(ABSDIF(avg_src, avg_ref)),
-                SQR(ABSDIF(uavg_src, uavg_ref)),
-                SQR(ABSDIF(vavg_src, vavg_ref)),
+                SQR(ABSDIF(avg_src, avg_ref)), /* Y */
+                SQR(ABSDIF(avgs[SUBVAR_U], avgs_ref[SUBVAR_U])), /* U */
+                SQR(ABSDIF(avgs[SUBVAR_V], avgs_ref[SUBVAR_V])), /* V */
                 yarea, carea,
                 residual_energy_src, quant_rd
                 )) {
@@ -1734,12 +1633,12 @@ mode_decision(DSV_HME *hme, DSV_PLANE *srcp, DSV_PLANE *refp,
     }
 
     /* see if we can afford to zero out the residuals */
-    if (DO_NOXMIT && var_src > (8 * yarea) && (!good_enough || mv->u.all) &&
+    if (DO_NOXMIT && (!good_enough || mv->u.all) &&
         !outofbounds(i, j, nxb, nyb, hme->params->blk_w, hme->params->blk_h, mv) && !hme->params->lossless) {
         unsigned xth = (quant_rd >> 19) * yarea;
 
         xth += var_ref;
-        xth = USUB(xth, (yarea * neidif * 2));
+        xth = USUB(xth, (yarea * 2));
         xth = xth * hme->avg_quant >> (DSV_MAX_QP_BITS + 3);
 
         if (avg_src < 64) {
@@ -1754,6 +1653,7 @@ mode_decision(DSV_HME *hme, DSV_PLANE *srcp, DSV_PLANE *refp,
             DSV_MV_SET_NOXMITC(mv, 1);
         }
 
+
 #if NO_RESIDUALS
         DSV_MV_SET_NOXMITY(mv, 1);
 #if NO_RESIDUALS == 2
@@ -1761,63 +1661,66 @@ mode_decision(DSV_HME *hme, DSV_PLANE *srcp, DSV_PLANE *refp,
 #endif
 #endif
     }
-    if (!DSV_MV_IS_INTRA(mv)) {
-        unsigned intra_metr = intra_metr_wxh(srcp->data, srcp->stride, avg_src, bw, bh, psy);
-        if (best < intra_metr) {
-            DSV_MV_SET_SIMCMPLX(mv, 1);
-        }
-    }
+
 #if 1 /* have intra blocks */
     if (!DSV_MV_IS_NOXMITY(mv)) {
-        DSV_FRAME *ogr;
-        DSV_PLANE ogrp;
+        test_subblock_intra_y(hme, mv, src_ptr, src_stride, nochange, bw, bh, vars, avgs, luma_total_energies, avgs_ref);
+    }
+#endif
+    if (!DSV_MV_IS_INTRA(mv)) {
+        if (best <= var_ref) {
+            DSV_MV_SET_SIMCMPLX(mv, 1);
+        }
+    } else {
+        DSV_PLANE *ogr;
         HAAR_REPORT mv_report;
         int is_fade;
 
-        ogr = hme->ogr[level];
-        dsv_plane_xy(ogr, &ogrp, 0, bx + fpelx, by + fpely);
-        haar_energy(hme, srcp->data, srcp->stride, ogrp.data, ogrp.stride, /* inter test with source reference */
-                    bw, bh, -1, ratio, &mv_report);
+        ogr = hme->ogr[level]->planes + 0;
+        /* inter test with source reference */
+        fasthaar(hme, src_ptr, src_stride, DSV_GET_XY(ogr, picvx, picvy), ogr->stride,
+                    bw, bh, -1, &mv_report, 0);
 
         is_fade = mv_report.total_energy_dc > 3 * mv_report.total_energy_ac;
-
-        test_subblock_intra_y(hme, mv,
-                srcp, refp,
-                var_ref, neidif, ratio, nochange,
-                bw, bh, vars, is_fade);
+        /* if fading, then do all intra so that a fade is actually performed
+         * instead of having one or two subblocks a different color
+         */
+        if (is_fade) {
+            mv->submask = DSV_MASK_ALL_INTRA;
+        }
     }
-    if (!DSV_MV_IS_NOXMITC(mv)) {
-        test_subblock_intra_c(hme->params, refmv, mv, residual_energy_src, bw, bh,
-                best, var_ref, nochange, quant_rd);
-    }
-#endif
     return 1;
 }
 
 static void
-estimate_block(DSV_HME *hme, int level, int i, int j, int nxb, int nyb, int step,
+estimate_block(DSV_HME *hme, int level, int i, int j, int nxb, int nyb,
         DSV_MV *parent, int gx, int gy,
         unsigned quant_rd, HME_FRAME_STATS *stats)
 {
-    DSV_PLANE srcp;
+    uint8_t *src_ptr;
+    int src_stride;
     int dx, dy;
-    int bx, by, bw, bh;
-    int k, m, n = 0;
-    DSV_MV *cands[MAX_CANDS];
-    unsigned best, score_zero, score_la, score, best_score;
-    unsigned qthresh, good_enough = 0;
-    int lax = 0, lay = 0, motion_bias;
+    int bx, by, bw, bh; /* luma block */
     int cbx, cby, cbw, cbh; /* chroma block */
+    int k, n = 0;
+    DSV_MV *cands[MAX_CANDS];
+    unsigned best, score_zero, score_la, score_g, best_score;
+    unsigned qthresh, minthresh, good_enough = 0;
+    int lax = 0, lay = 0, motion_bias;
     PSY_COEFS psy;
     unsigned var_src = 0, avg_src = 0;
-    unsigned vars[N_SUBVARS];
-    unsigned yarea;
-    HAAR_REPORT zero_report;
+    unsigned vars[N_SUBVARS], avgs[N_SUBVARS];
+    unsigned zo_score = 0, yarea;
     DSV_MV *mv, *mvf;
     int hs, vs;
     DSV_FRAME *src, *ref, *ogr;
     unsigned parent_mask;
     int y_w, y_h;
+    unsigned nzeros = NNEIGH;
+    DSV_MV nei[NNEIGH];
+    DSV_MV neiref[NNEIGH];
+    int has_ref;
+    int step;
 
     y_w = hme->params->blk_w;
     y_h = hme->params->blk_h;
@@ -1826,6 +1729,7 @@ estimate_block(DSV_HME *hme, int level, int i, int j, int nxb, int nyb, int step
     ref = hme->ref[level];
     ogr = hme->ogr[level];
 
+    step = 1 << level;
     parent_mask = ~(unsigned) ((step << 1) - 1);
 
     mvf = hme->mvf[level];
@@ -1833,76 +1737,67 @@ estimate_block(DSV_HME *hme, int level, int i, int j, int nxb, int nyb, int step
     hs = DSV_FORMAT_H_SHIFT(hme->params->vidmeta->subsamp);
     vs = DSV_FORMAT_V_SHIFT(hme->params->vidmeta->subsamp);
 
-    /* defaults */
-    psy.err_weight = 3;
-    psy.tex_weight = 0;
-    psy.avg_weight = 0;
-
     bx = (i * y_w) >> level;
     by = (j * y_h) >> level;
-    cbx = (i * y_w) >> (level + hs);
-    cby = (j * y_h) >> (level + vs);
+    cbx = bx >> hs;
+    cby = by >> vs;
 
-    memset(&hme->mv_bank, 0, sizeof(hme->mv_bank));
     hme->n_mv_bank_used = 0;
-    dsv_plane_xy(src, &srcp, 0, bx, by);
-    bw = MIN(srcp.w, y_w);
-    bh = MIN(srcp.h, y_h);
-    cbw = bw >> hs;
-    cbh = bh >> vs;
-    yarea = bw * bh;
-    ADD_MV_XY(cands, 0, 0);
-    motion_bias = y_w * y_h;
+    clear_mv_cache(hme);
+
+    src_ptr = DSV_GET_XY(src->planes + 0, bx, by);
+    src_stride = src->planes[0].stride;
+
+    bw = CLAMP(y_w, 0, src->planes[0].w - bx);
+    bh = CLAMP(y_h, 0, src->planes[0].h - by);
+    cbw = CLAMP(y_w >> hs, 0, src->planes[1].w - cbx);
+    cbh = CLAMP(y_h >> vs, 0, src->planes[1].h - cby);
 
     /* bounds check for safety */
-    if (bw <= 0 || bh <= 0 || cbw <= 0 || cbh <= 0 || (bx >= src->width) || (by >= src->height)) {
-        DSV_MV zmv = { 0 }; /* inter with no other flag */
-        mvf[i + j * nxb] = zmv;
+    if (bw <= 1 || bh <= 1 || cbw <= 1 || cbh <= 1 || (bx >= src->width) || (by >= src->height)) {
+        /* mvf is zero-initialized (which is what we want in this case) */
         return;
     }
-    if (!SQUARED_LEVELS(level)) {
-        unsigned minvar, maxvar;
-        int tvar;
+    yarea = bw * bh;
 
-        subblock_details(vars, src,
-                bx, by, bw, bh,
-                cbx, cby, cbw, cbh);
-        minvar = MIN4(vars[0], vars[1], vars[2], vars[3]);
-        maxvar = MAX4(vars[0], vars[1], vars[2], vars[3]);
-        var_src = minvar + maxvar;
-        avg_src = block_avg(srcp.data, srcp.stride, bw, bh);
+    subblock_details(vars, avgs, src,
+            bx, by, bw, bh,
+            cbx, cby, cbw, cbh);
+    var_src = DSV_SUM4(vars[0], vars[1], vars[2], vars[3]);
+    avg_src = DSV_UAVG4(avgs[0], avgs[1], avgs[2], avgs[3]);
 
-        tvar = var_src + SQR(var_src >> 10);
-        tvar = ((tvar * hme->avg_quant) / (bw * bh << 6));
-        motion_bias = tvar / (2 + (abs(gx) + abs(gy)));
-        if (var_src <= (unsigned) MIN(bw * bh * hme->avg_quant >> 8, 8 * bw * bh)) {
-            psy.err_weight = 2;
-            psy.tex_weight = 2;
-            psy.avg_weight = 1;
-        } else if (var_src <= (unsigned) (bw * bh * hme->avg_quant >> 6)) {
-            psy.err_weight = 2;
-            psy.tex_weight = 2;
-            psy.avg_weight = 1;
-            motion_bias = 0; /* zero it to keep smooth motion smooth */
-        } else {
-            psy.err_weight = 2;
-            psy.tex_weight = 1;
-            psy.avg_weight = 2;
-        }
-    } else {
-        memset(vars, 0, sizeof(vars));
-    }
-    if (hme->params->lossless) {
-        psy.err_weight = 3;
+    if (level == 0) {
+        psy.err_weight = 2;
+        psy.tex_weight = 1;
+        psy.avg_weight = 0;
+    } else if (level == 1) {
+        psy.err_weight = 1;
         psy.tex_weight = 0;
         psy.avg_weight = 0;
+    } else {
+        psy.err_weight = 1;
+        psy.tex_weight = 0;
+        psy.avg_weight = 1;
     }
+
+    if (var_src <= (unsigned) (yarea * hme->avg_quant >> 6)) {
+        motion_bias = 0; /* zero it to keep smooth motion smooth */
+    } else {
+        motion_bias = (var_src * hme->avg_quant) / ((128 + (abs(gx) + abs(gy))) * yarea);
+    }
+    has_ref = (hme->ref_mvf != NULL);
+    get_neighbors(mvf, hme, i, j, step, nei, 0);
+    if (has_ref) { /* if we have access to the previous frame's MVs */
+        get_neighbors(hme->ref_mvf, hme, i, j, step, neiref, 1);
+    }
+    /* add zero vector first */
+    ADD_MV_XY(cands, 0, 0);
     if (parent != NULL) {
 #define N_POINTS (1 + 8)
         static READONLY int pt[N_POINTS * 2] = { 0, 0,
                 -2,  0,   2, 0,   0, -2,    0, 2,
                 -2, -2,   2, 2,   2, -2,   -2, 2 };
-        int x, y, pi, pj;
+        int m, x, y, pi, pj;
         int sumx = 0, sumy = 0, npar = 0;
         DSV_MV *lcand[16];
 
@@ -1928,10 +1823,14 @@ estimate_block(DSV_HME *hme, int level, int i, int j, int nxb, int nyb, int step
             ADD_MV_XY(cands, lax, lay);
             lax = DSV_SAR(lax, level);
             lay = DSV_SAR(lay, level);
-
-            n = add_spatial_predictions(level, i, j, n, cands, hme->params, mvf, hme);
-            n = add_temporal_predictions(level, i, j, n, cands, hme->params, hme);
-
+            if (level == 0) {
+                n = add_spatial_prediction(i, j, n, cands, mvf, hme);
+            }
+            /* add spatial and temporal neighbors as predictions */
+            n = add_neighbors(n, cands, nei, hme);
+            if (has_ref && hme->params->effort > 5) {
+                n = add_neighbors(n, cands, neiref, hme);
+            }
             ADD_MV_XY(cands, gx, gy);
 
             for (m = 0; m < nl; m++) {
@@ -1949,50 +1848,57 @@ estimate_block(DSV_HME *hme, int level, int i, int j, int nxb, int nyb, int step
     n = remove_dupes(cands, n);
 
     best = 0;
-    best_score = score_zero = score_la = UINT_MAX;
+    best_score = score_zero = score_la = score_g = UINT_MAX;
     /* find best candidate */
     for (k = 0; k < n; k++) {
+        int pvx, pvy;
+        unsigned score;
+
         dx = cands[k]->u.mv.x;
         dy = cands[k]->u.mv.y;
 
-        if (invalid_block(ref, bx + dx, by + dy, bw, bh, 0)) {
+        pvx = bx + dx;
+        pvy = by + dy;
+        if (invalid_block(ref, pvx, pvy, bw, bh, 0)) {
             continue;
         }
+        score = get_mv_cache(hme, pvx, pvy);
+        if (score == MV_NOT_CACHED) {
+            score = fastmetr(src_ptr, src_stride,
+                            DSV_GET_XY(ref->planes + 0, pvx, pvy),
+                            (ref->planes + 0)->stride, bw, bh, &psy);
+            if (hme->enc->do_chroma_me && level != 0) {
+                int cbmx, cbmy;
+                int cpl;
+                unsigned cscore = 0;
 
-        score = hier_metr(level, srcp.data, srcp.stride,
-                DSV_GET_XY(ref->planes + 0, bx + dx, by + dy),
-                (ref->planes + 0)->stride, bw, bh, &psy);
-        if (hme->enc->do_chroma_me && level != 0 && cbw && cbh) {
-            int cbmx, cbmy;
-            int cpl;
-            unsigned cscore = 0;
-
-            cbmx = cbx + DSV_SAR(dx, hs);
-            cbmy = cby + DSV_SAR(dy, vs);
-            for (cpl = 1; cpl <= 2; cpl++) {
-                DSV_PLANE srccr;
-                dsv_plane_xy(src, &srccr, cpl, cbx, cby);
-                cscore += hier_metr(level, srccr.data, srccr.stride,
-                        DSV_GET_XY(ref->planes + cpl, cbmx, cbmy),
-                        (ref->planes + cpl)->stride, cbw, cbh, &chroma_me_psy);
+                cbmx = cbx + DSV_SAR(dx, hs);
+                cbmy = cby + DSV_SAR(dy, vs);
+                for (cpl = 1; cpl <= 2; cpl++) {
+                    cscore += fastmetr(
+                            DSV_GET_XY(src->planes + cpl, cbx, cby),
+                            (src->planes + cpl)->stride,
+                            DSV_GET_XY(ref->planes + cpl, cbmx, cbmy),
+                            (ref->planes + cpl)->stride, cbw, cbh, &chroma_me_psy);
+                }
+                BLEND_SCORES(score, cscore);
             }
-            BLEND_SCORES(score, cscore);
+            put_mv_cache(hme, pvx, pvy, score);
         }
 
         if (dx == 0 && dy == 0) {
             score_zero = score;
         }
-        if (dx == lax && dy == lay) {
-            score_la = score;
-        }
         score += mv_cost(mvf, hme->params, i, j,
                 MK_MV_COMP(dx * step, 0, 0),
-                MK_MV_COMP(dy * step, 0, 0), hme->avg_quant, level);
+                MK_MV_COMP(dy * step, 0, 0), hme->avg_quant);
         if (dx == lax && dy == lay) {
             score = USUB(score, (motion_bias >> level));
+            score_la = score;
         }
         if (dx == gx && dy == gy) {
             score += 16 * yarea / MAX(k, 1); /* k can't be zero here but why not be extra safe? */
+            score_g = score;
         }
         if (best_score > score) {
             best_score = score;
@@ -2002,135 +1908,124 @@ estimate_block(DSV_HME *hme, int level, int i, int j, int nxb, int nyb, int step
 
     dx = cands[best]->u.mv.x;
     dy = cands[best]->u.mv.y;
-#define IN_THRESH(bestsc, refsc) refsc <= bestsc || ((unsigned) ABSDIF(bestsc, refsc) <= (unsigned) (var_src))
-    if ((best_score < (avg_src < 64 ? (8 * yarea) : (4 * yarea))) && (score_la < (1 << 20))) {
-        if (IN_THRESH(best_score, score_la)) {
-            dx = lax;
-            dy = lay;
-            best_score = score_la;
-        }
-    }
+
     mv = &mvf[i + j * nxb];
-    memset(mv, 0, sizeof(*mv));
 
     best = best_score;
-    m = 0;
 
-    qthresh = (unsigned) (hme->avg_quant * bw * bh >> 11);
-
-    if (DO_GOOD_ENOUGH) {
-        unsigned minthresh, nzeros = NNEIGH;
-        DSV_MV nei[NNEIGH];
-        int ne, logfactor;
-        int is_zero_fade = 0;
-
-        /* compare to source reference frame */
-        unsigned zoscore = fastmetr(srcp.data, srcp.stride,
-                            DSV_GET_XY(&ogr->planes[0], bx, by),
-                            ogr->planes[0].stride, bw, bh, &psy);
-        if (hme->enc->do_chroma_me) {
-            int cpl;
-            unsigned cscore = 0;
-            for (cpl = 1; cpl <= 2; cpl++) {
-                DSV_PLANE srccr;
-                dsv_plane_xy(src, &srccr, cpl, cbx, cby);
-                cscore += fastmetr(srccr.data, srccr.stride,
-                        DSV_GET_XY(ogr->planes + cpl, cbx, cby),
-                        (ogr->planes + cpl)->stride, cbw, cbh, &chroma_me_psy);
-            }
-            BLEND_SCORES(zoscore, cscore);
-        }
-        get_neighbors(mvf, hme->params, i, j, step, nei, 0);
-
-        haar_energy(hme, srcp.data, srcp.stride, DSV_GET_XY(&ogr->planes[0], bx, by), ogr->planes[0].stride,
-                      bw, bh, -1, 32, &zero_report);
-
-        is_zero_fade = zero_report.total_energy_dc > 3 * zero_report.total_energy_ac;
-
-        /* increase threshold depending on the motion of neighboring blocks */
-        for (ne = 0; ne < NNEIGH; ne++) {
-            nzeros -= (nei[ne].u.all != 0);
-        }
-        logfactor = dsv_flb2(hme->avg_quant / 16);
-        logfactor = SQR(logfactor) >> 16;
-        if (hme->avg_quant < 768) {
-            logfactor = logfactor - (768 - i) / 8;
-        }
-        logfactor = MAX(1, (logfactor >> level));
-        minthresh = ((is_zero_fade ? logfactor : 1) * (level + 1) * (bw * bh * nzeros) + 4) >> 3;
-        qthresh = MAX(qthresh, minthresh);
-        if (zoscore <= qthresh) {
-            /* bias towards zero vector */
-            best = (level == 0) ? score_zero : 0;
-            dx = 0;
-            dy = 0;
-            good_enough = 1;
+    qthresh = (unsigned) (MIN(hme->avg_quant, 1024) * yarea >> 11);
+    if ((best < (qthresh * MAX(64, 255 - avg_src) / 64)) && (score_la < (1 << 20))) {
+        if (score_la <= best || ABSDIF(best, score_la) <= (var_src / 2)) {
+            best = (level == 0) ? score_la : 0;
+            dx = lax;
+            dy = lay;
         }
     }
 
-    if (!good_enough) {
-        /* try to improve upon the best candidate vector by
-         * searching in a rectangular fashion around it */
-        good_enough = refine_best_fpel_cand(hme, level, i, j,
-                &dx, &dy, &best, qthresh,
-                &srcp,
-                bx, by, bw, bh, &psy, cbx, cby, cbw, cbh);
+    /* increase threshold depending on the motion of neighboring blocks */
+    for (k = 0; k < NNEIGH; k++) {
+        nzeros -= (nei[k].u.all != 0);
     }
+
+    qthresh = MAX(qthresh, (((SQR(level + 1) * yarea * SQR(nzeros)) + 32) >> 6));
+
+    /* compare to source reference frame */
+    zo_score = fastmetr(src_ptr, src_stride,
+            DSV_GET_XY(&ogr->planes[0], bx, by),
+            ogr->planes[0].stride, bw, bh, &psy);
+    if (hme->enc->do_chroma_me) {
+        int cpl;
+        unsigned cscore = 0;
+        for (cpl = 1; cpl <= 2; cpl++) {
+            cscore += fastmetr(
+                    DSV_GET_XY(src->planes + cpl, cbx, cby),
+                    (src->planes + cpl)->stride,
+                    DSV_GET_XY(ogr->planes + cpl, cbx, cby),
+                    (ogr->planes + cpl)->stride, cbw, cbh, &chroma_me_psy);
+        }
+        BLEND_SCORES(zo_score, cscore);
+    }
+
+    if (zo_score <= qthresh) {
+        /* bias towards zero vector */
+        best = (level == 0) ? (score_zero - (score_zero >> (1 + NNEIGH - nzeros))) : 0;
+        dx = 0;
+        dy = 0;
+    }
+    minthresh = 0;
+    if (lax == 0 && lay == 0 && gx == 0 && gy == 0) {
+        minthresh = (SQR(MIN(hme->avg_quant, 1024)) * 8 / (ABSDIF(score_g, score_la) + zo_score + 1));
+    }
+    /* try to improve upon the best candidate vector by
+     * searching in a rectangular fashion around it */
+    good_enough = refine_best_fpel_cand(hme, level, i, j,
+            &dx, &dy, &best, qthresh, minthresh,
+            src_ptr, src_stride,
+            bx, by, bw, bh, &psy, cbx, cby, cbw, cbh);
+
     /* scale vector back to full-resolution */
     mv->u.mv.x = dx * step;
     mv->u.mv.y = dy * step;
 
     /* mode decision and potential subpixel motion estimation at base level */
     if (level == 0) {
-        int fpelx, fpely; /* full-pel MV coords */
-        unsigned best_fp;
+        int fpelx, fpely, cbmx, cbmy; /* full-pel MV coords & chroma versions of them */
+        int picvx, picvy; /* absolute (picture-space) vector */
         unsigned var_ref = 0, avg_ref = 0;
+        unsigned vars_ref[N_SUBVARS], avgs_ref[N_SUBVARS];
         int eprm = 0;
-        DSV_PLANE refp;
 
         fpelx = mv->u.mv.x;
         fpely = mv->u.mv.y;
         if (fpelx == lax && fpely == lay) {
             best += motion_bias;
         }
-        best_fp = best;
         mv->u.all = 0;
         /* try subpel ? */
         if (hme->params->effort >= 4) {
             /* first search local average from parents */
-            if (!invalid_block(ref, bx + lax, by + lay, bw, bh, 4)) {
+            if (score_la <= best && hme->params->effort >= 8 &&
+                    !invalid_block(ref, bx + lax, by + lay, bw, bh, 4)) {
                 best = subpixel_ME(hme, mvf, mv, lax, lay, src, ref, i, j,
-                        best_fp,
-                        var_src, qthresh, bx, by, bw, bh, &psy);
+                        best, var_src, qthresh, bx, by, bw, bh, has_ref, nei, neiref, &psy);
                 if (mv->u.all) { /* found a subpel */
                     fpelx = lax;
                     fpely = lay;
                 }
             }
-            if (!mv->u.all && !good_enough && !invalid_block(ref, bx + fpelx, by + fpely, bw, bh, 4)) {
+            if (!mv->u.all && !good_enough && !(fpelx == lax && fpely == lay) &&
+                    !invalid_block(ref, bx + fpelx, by + fpely, bw, bh, 4)) {
                 /* if nothing so far, search final MV from HME */
                 best = subpixel_ME(hme, mvf, mv, fpelx, fpely, src, ref, i, j,
-                        best_fp,
-                        var_src, qthresh, bx, by, bw, bh, &psy);
+                        best, var_src, qthresh, bx, by, bw, bh, has_ref, nei, neiref, &psy);
             }
         }
 
         mv->u.mv.x = MK_MV_COMP(fpelx, 0, mv->u.mv.x);
         mv->u.mv.y = MK_MV_COMP(fpely, 0, mv->u.mv.y);
 
-        dsv_plane_xy(ref, &refp, 0, bx + fpelx, by + fpely);
-        var_ref = block_detail(refp.data, refp.stride, bw, bh, &avg_ref);
+        picvx = bx + fpelx;
+        picvy = by + fpely;
 
+        cbmx = cbx + DSV_SAR(fpelx, hs);
+        cbmy = cby + DSV_SAR(fpely, vs);
+        subblock_details(vars_ref, avgs_ref, ref,
+                         picvx, picvy, bw, bh,
+                         cbmx, cbmy, cbw, cbh);
+        var_ref = DSV_SUM4(vars_ref[0], vars_ref[1], vars_ref[2], vars_ref[3]);
+        avg_ref = DSV_UAVG4(avgs_ref[0], avgs_ref[1], avgs_ref[2], avgs_ref[3]);
         /* end-of-block stats */
         if (mode_decision(hme,
-                &srcp, &refp,
+                src_ptr, src_stride,
                 mv, level,
-                bx, by, bw, bh, cbx, cby, cbw, cbh,
-                best, best_fp, yarea,
+                bx, by, bw, bh,
+                cbx, cby, cbmx, cbmy, cbw, cbh,
+                best,
                 avg_src, var_src, avg_ref, var_ref,
-                fpelx, fpely, dsv_neighbordif(mvf, hme->params, i, j),
-                vars, good_enough, i, j, nxb, nyb,
-                quant_rd, &psy)) {
+                picvx, picvy,
+                vars, avgs,
+                avgs_ref, good_enough, i, j, nxb, nyb,
+                quant_rd)) {
             /* block will be coded, gather some extra stats */
             unsigned merr = DSV_UDIV_ROUND(best, yarea);
             mv->err[0] = merr;
@@ -2138,15 +2033,23 @@ estimate_block(DSV_HME *hme, int level, int i, int j, int nxb, int nyb, int step
             if (merr) {
                 stats->n_in_avg++;
             }
+            merr = DSV_UDIV_ROUND(var_src, yarea);
+            mv->err[1] = clamp_u8(merr);
+            stats->total_active_var += merr;
+            if (mv->u.all) {
+                stats->n_active++;
+            }
             /* more difference, more likely to need a scene change */
-            stats->ndiff += (zero_report.total_energy * hme->avg_quant / ((DSV_MAX_QP + 1) * yarea) > 11);
+            stats->ndiff += (zo_score * 7 * hme->avg_quant) >= (3 * (yarea << (DSV_MAX_QP_BITS + 4)));
         }
-        calc_EPRM(&srcp, &refp, mv->dc & 0xff, avg_ref, bw, bh, &eprm);
+        calc_EPRM(src_ptr, src_stride,
+                DSV_GET_XY(ref->planes + 0, picvx, picvy), ref->planes[0].stride,
+                mv->dc & 0xff, avg_ref, bw, bh, &eprm);
 
         if (best > 0) {
             stats->num_eligible_blocks++;
         }
-        stats->total_var += USUB(var_src, var_ref) * 256 / yarea;
+        stats->total_var += DSV_UDIV_ROUND(USUB(var_src, var_ref), yarea);
         if (DSV_MV_IS_INTRA(mv)) {
             int merged = (mv->dc & DSV_SRC_DC_PRED) ? (eprm & EPRM_D) : (eprm & EPRM_I);
             if (mv->submask != DSV_MASK_ALL_INTRA) {
@@ -2157,7 +2060,7 @@ estimate_block(DSV_HME *hme, int level, int i, int j, int nxb, int nyb, int step
             /* intra does not have subpel precision */
             mv->u.mv.x = MK_MV_COMP(fpelx, 0, 0);
             mv->u.mv.y = MK_MV_COMP(fpely, 0, 0);
-            stats->total_ivar += var_src * 256 / yarea;
+            stats->total_ivar += DSV_UDIV_ROUND(var_src, yarea);
         } else {
             if (mv->submask) {
                 DSV_ASSERT(0); /* should never happen because inter blocks don't have submasks */
@@ -2190,12 +2093,9 @@ refine_level(DSV_HME *hme, int level, int gx, int gy)
     }
 
     step = 1 << level;
-
     for (j = 0; j < nyb; j += step) {
         for (i = 0; i < nxb; i += step) {
-            estimate_block(hme, level, i, j, nxb, nyb, step,
-                    parent, gx, gy,
-                    quant_rd, &stats);
+            estimate_block(hme, level, i, j, nxb, nyb, parent, gx, gy, quant_rd, &stats);
         }
     }
     if (level == 0) {
@@ -2208,14 +2108,63 @@ refine_level(DSV_HME *hme, int level, int gx, int gy)
         for (j = 0; j < nyb; j++) {
             for (i = 0; i < nxb; i++) {
                 DSV_MV *mv = &mvf[i + j * nxb];
-                err_var += ABSDIF(mv->err[0], hme->mes->avg_err);
+                if (mv->err[0]) {
+                    err_var += ABSDIF(mv->err[0], hme->mes->avg_err);
+                }
             }
         }
         hme->mes->var_err = err_var / MAX(stats.n_in_avg, 1);
         hme->mes->tot_var = stats.total_var / (nxb * nyb);
-        hme->mes->tot_ivar = stats.total_ivar * stats.nintra / (nxb * nyb);
+        hme->mes->tot_ivar = (stats.total_ivar >> 4) * stats.nintra / MAX(1, nxb * nyb >> 4);
+        hme->mes->tot_active_var = stats.total_active_var / MAX(stats.n_active, 1);
+        hme->mes->intra_pct = stats.nintra * 100 / (nxb * nyb);
     }
     return 0;
+}
+
+static void
+global_motion(DSV_MV *vecs, DSV_PARAMS *p, int level, int *gx, int *gy)
+{
+    int i, j;
+    int avgx = 0, avgy = 0;
+    int nblk = 0;
+    DSV_MV *mv;
+    int step;
+    step = 1 << level;
+
+    for (j = 0; j < p->nblocks_v; j += step) {
+        for (i = 0; i < p->nblocks_h; i += step) {
+            mv = &vecs[i + j * p->nblocks_h];
+
+            avgx += mv->u.mv.x;
+            avgy += mv->u.mv.y;
+            nblk++;
+        }
+    }
+    if (nblk) {
+        *gx = avgx / nblk;
+        *gy = avgy / nblk;
+    } else {
+        *gx = 0;
+        *gy = 0;
+    }
+}
+
+extern void
+dsv_hme(DSV_HME *hme)
+{
+    int i = hme->enc->pyramid_levels;
+    int globalx = 0, globaly = 0;
+
+    while (i >= 0) {
+        refine_level(hme, i, globalx, globaly);
+        if (i != 0) {
+            global_motion(hme->mvf[i], hme->params, i, &globalx, &globaly);
+        }
+        i--;
+    }
+    hme->global_motion->u.mv.x = CLAMP(globalx, -16384, 16384);
+    hme->global_motion->u.mv.y = CLAMP(globaly, -16384, 16384);
 }
 
 extern DSV_MV *
@@ -2235,7 +2184,8 @@ dsv_intra_analysis(DSV_FRAME *src, DSV_PARAMS *params, uint8_t *sb_facs)
     bound_scale = CLAMP(scale, 256, 512);
     for (j = 0; j < nyb; j++) {
         for (i = 0; i < nxb; i++) {
-            DSV_PLANE srcp;
+            uint8_t *src_ptr;
+            int src_stride;
             int bx, by, bw, bh;
             DSV_MV *mv;
             unsigned var_t;
@@ -2249,6 +2199,7 @@ dsv_intra_analysis(DSV_FRAME *src, DSV_PARAMS *params, uint8_t *sb_facs)
             uint8_t ds2[SQR(DSV_MAX_BLOCK_SIZE / 2 + 1)];
             uint8_t ds4[SQR(DSV_MAX_BLOCK_SIZE / 4 + 1)];
             unsigned vars[N_SUBVARS];
+            unsigned avgs[N_SUBVARS];
 
             bx = (i * y_w);
             by = (j * y_h);
@@ -2262,19 +2213,20 @@ dsv_intra_analysis(DSV_FRAME *src, DSV_PARAMS *params, uint8_t *sb_facs)
             if ((bx >= src->width) || (by >= src->height)) {
                 continue;
             }
-            dsv_plane_xy(src, &srcp, 0, bx, by);
 
-            bw = MIN(srcp.w, y_w);
-            bh = MIN(srcp.h, y_h);
+            src_ptr = DSV_GET_XY(src->planes + 0, bx, by);
+            src_stride = src->planes[0].stride;
+            bw = CLAMP(y_w, 0, src->planes[0].w - bx);
+            bh = CLAMP(y_h, 0, src->planes[0].h - by);
             yarea = bw * bh;
 
             subsamp = params->vidmeta->subsamp;
             cbx = i * (y_w >> DSV_FORMAT_H_SHIFT(subsamp));
             cby = j * (y_h >> DSV_FORMAT_V_SHIFT(subsamp));
-            cbw = bw >> DSV_FORMAT_H_SHIFT(subsamp);
-            cbh = bh >> DSV_FORMAT_V_SHIFT(subsamp);
+            cbw = CLAMP(y_w >> DSV_FORMAT_H_SHIFT(subsamp), 0, src->planes[1].w - cbx);
+            cbh = CLAMP(y_h >> DSV_FORMAT_V_SHIFT(subsamp), 0, src->planes[1].h - cby);
 
-            subblock_details(vars, src,
+            subblock_details(vars, avgs, src,
                     bx, by, bw, bh,
                     cbx, cby, cbw, cbh);
             avgvar = DSV_UAVG4(vars[0], vars[1], vars[2], vars[3]);
@@ -2284,22 +2236,20 @@ dsv_intra_analysis(DSV_FRAME *src, DSV_PARAMS *params, uint8_t *sb_facs)
 
             avgvar = USUB(vars[0] + vars[1] + vars[2] + vars[3] + vars[4] + vars[5], avgvar);
 
-            dsb(srcp.data, srcp.stride, bw, bh, ds2, DSV_MAX_BLOCK_SIZE / 2);
+            dsb(src_ptr, src_stride, bw, bh, ds2, DSV_MAX_BLOCK_SIZE / 2);
             dsb(ds2, DSV_MAX_BLOCK_SIZE / 2, bw / 2, bh / 2, ds4, DSV_MAX_BLOCK_SIZE / 4);
             if (params->do_psy & (DSV_PSY_ADAPTIVE_RINGING | DSV_PSY_CONTENT_ANALYSIS)) {
                 int skip_tones;
-                int uavg, vavg;
                 unsigned dum0, dum1;
                 unsigned var2, var4;
                 unsigned luma_avg;
 
-                var2 = block_var(ds2, DSV_MAX_BLOCK_SIZE / 2, bw / 2, bh / 2, &dum0);
-                var4 = block_var(ds4, DSV_MAX_BLOCK_SIZE / 4, bw / 4, bh / 4, &dum1);
+                var2 = fastdetail(ds2, DSV_MAX_BLOCK_SIZE / 2, bw / 2, bh / 2, &dum0);
+                var4 = fastdetail(ds4, DSV_MAX_BLOCK_SIZE / 4, bw / 4, bh / 4, &dum1);
 
-                luma_avg = block_avg(srcp.data, srcp.stride, bw, bh);
+                luma_avg = DSV_UAVG4(avgs[0], avgs[1], avgs[2], avgs[3]);
 
-                c_average(src->planes, cbx, cby, cbw, cbh, &uavg, &vavg);
-                chroma_analysis(params->vidmeta, &cpsy, luma_avg, uavg, vavg);
+                chroma_analysis(params->vidmeta, &cpsy, luma_avg, avgs[SUBVAR_U], avgs[SUBVAR_V]);
 
                 ringing = 0;
                 if (cpsy.nature) {
@@ -2310,7 +2260,7 @@ dsv_intra_analysis(DSV_FRAME *src, DSV_PARAMS *params, uint8_t *sb_facs)
                     ringing &= var4 < yarea / 4;
                 }
 
-                if (MIN4(vars[0], vars[1], vars[2], vars[3]) <= maxvar * 16 / MAX(scale, 1)) {
+                if (MIN4(vars[0], vars[1], vars[2], vars[3]) <= maxvar / 4) {
                     ringing = 0;
                 }
 
@@ -2344,47 +2294,3 @@ dsv_intra_analysis(DSV_FRAME *src, DSV_PARAMS *params, uint8_t *sb_facs)
     }
     return ba;
 }
-
-static void
-global_motion(DSV_MV *vecs, DSV_PARAMS *p, int level, int *gx, int *gy)
-{
-    int i, j;
-    int avgx = 0, avgy = 0;
-    int nblk = 0;
-    DSV_MV *mv;
-    int step;
-    step = 1 << level;
-
-    for (j = 0; j < p->nblocks_v; j += step) {
-        for (i = 0; i < p->nblocks_h; i += step) {
-            mv = &vecs[i + j * p->nblocks_h];
-
-            avgx += mv->u.mv.x;
-            avgy += mv->u.mv.y;
-            nblk++;
-        }
-    }
-    if (nblk) {
-        *gx = avgx * 2 / nblk; /* scale up for next highest level */
-        *gy = avgy * 2 / nblk;
-    } else {
-        *gx = 0;
-        *gy = 0;
-    }
-}
-
-extern void
-dsv_hme(DSV_HME *hme)
-{
-    int i = hme->enc->pyramid_levels;
-    int globalx = 0, globaly = 0;
-
-    while (i >= 0) {
-        refine_level(hme, i, globalx, globaly);
-        if (i != 0) {
-            global_motion(hme->mvf[i], hme->params, i, &globalx, &globaly);
-        }
-        i--;
-    }
-}
-

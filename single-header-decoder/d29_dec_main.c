@@ -1,6 +1,6 @@
 /*****************************************************************************/
 /*
- * Digital Subband Video 2.8 Single-Header Decoder Implementation
+ * Digital Subband Video 2.9 Single-Header Decoder Implementation
  *
  *     -
  *    =--  2024-2026 EMMIR
@@ -15,7 +15,7 @@
 
 #define _DSV2_IMPL_
 #define _DSV2_MEMORY_STATS_
-#include "dsv28dec.h"
+#include "dsv29dec.h"
 
 #include <errno.h>
 
@@ -190,7 +190,7 @@ get_param(char *argv)
             return 0;
         }
         lvl = CLAMP(lvl, 0, 4);
-        d28_set_log_level(lvl);
+        d29_set_log_level(lvl);
         return 1;
     }
     if (prefixcmp("inp=", &p)) {
@@ -309,16 +309,21 @@ conv411to420(DSV_PLANE *srcf, DSV_PLANE *dstf)
 static void
 conv410to420(DSV_PLANE *srcf, DSV_PLANE *dstf)
 {
-    int i, j, w, h;
-    uint8_t *src, *dst;
+    int i, j;
+    uint8_t *src = srcf->data;
+    uint8_t *dst = dstf->data;
 
-    w = srcf->w * 2;
-    h = srcf->h * 2;
-    src = srcf->data;
-    dst = dstf->data;
-    for (j = 0; j < h; j++) {
-        for (i = 0; i < w; i++) {
-            dst[i + dstf->stride * j] = src[(i >> 1) + srcf->stride * (j >> 1)];
+    for (j = 0; j < dstf->h; ++j) {
+        int sy = j / 2;
+        if (sy >= srcf->h) {
+            sy = srcf->h - 1;
+        }
+        for (i = 0; i < dstf->w; ++i) {
+            int sx = i / 2;
+            if (sx >= srcf->w) {
+                sx = srcf->w - 1;
+            }
+            dst[i + j * dstf->stride] = src[sx + sy * srcf->stride];
         }
     }
 }
@@ -326,14 +331,14 @@ conv410to420(DSV_PLANE *srcf, DSV_PLANE *dstf)
 static DSV_FRAME *
 convert_to_420(DSV_FRAME *frame, DSV_META *meta)
 {
-    DSV_FRAME *f420 = d28_mk_frame(DSV_SUBSAMP_420, frame->width, frame->height, 0);
+    DSV_FRAME *f420 = d29_mk_frame(DSV_SUBSAMP_420, frame->width, frame->height, 0);
     if (meta->subsamp == DSV_SUBSAMP_444) {
-        DSV_FRAME *f422 = d28_mk_frame(DSV_SUBSAMP_422, frame->width, frame->height, 0);
+        DSV_FRAME *f422 = d29_mk_frame(DSV_SUBSAMP_422, frame->width, frame->height, 0);
         conv444to422(&frame->planes[1], &f422->planes[1]);
         conv444to422(&frame->planes[2], &f422->planes[2]);
         conv422to420(&f422->planes[1], &f420->planes[1]);
         conv422to420(&f422->planes[2], &f420->planes[2]);
-        d28_frame_ref_dec(f422);
+        d29_frame_ref_dec(f422);
     } else if (meta->subsamp == DSV_SUBSAMP_422 || meta->subsamp == DSV_SUBSAMP_UYVY) {
         conv422to420(&frame->planes[1], &f420->planes[1]);
         conv422to420(&frame->planes[2], &f420->planes[2]);
@@ -427,7 +432,7 @@ decode(void)
             return EXIT_FAILURE;
         }
     }
-    d28_dec_init(&dec);
+    d29_dec_init(&dec);
     to_420p = get_optval(dec_params, "out420p");
     as_y4m = get_optval(dec_params, "y4m");
     if (verbose) {
@@ -445,25 +450,25 @@ decode(void)
         /* attempt to read header from input stream */
         n = fread(hdr, 1, DSV_PACKET_HDR_SIZE, inpfile);
         /* process potential packet header */
-        if (d28_mk_packet_buf(hdr, n, &buffer, &packet_type) < 0) {
+        if (d29_mk_packet_buf(hdr, n, &buffer, &packet_type) < 0) {
             DSV_ERROR(("error reading packet header"));
             break;
         }
         /* good packet header, so we read the number of bytes the packet contains */
         n = fread(buffer.data + DSV_PACKET_HDR_SIZE, 1, buffer.len - DSV_PACKET_HDR_SIZE, inpfile);
         if (n < buffer.len - DSV_PACKET_HDR_SIZE) {
-            d28_buf_free(&buffer);
+            d29_buf_free(&buffer);
             DSV_ERROR(("error reading packet payload"));
             break;
         }
         /* give the full packet to the decoder */
-        code = d28_dec(&dec, &buffer, &frame, &frameno);
+        code = d29_dec(&dec, &buffer, &frame, &frameno);
 
         if (code == DSV_DEC_GOT_META) {
             static int got_it_once = 0;
             /* TODO: check if parameters changed mid-video? */
             if (!got_it_once) {
-                meta = d28_get_metadata(&dec);
+                meta = d29_get_metadata(&dec);
                 got_it_once = 1;
                 DSV_INFO(("got metadata"));
             }
@@ -494,12 +499,12 @@ decode(void)
             }
             if (to_420p && meta->subsamp != DSV_SUBSAMP_420) {
                 DSV_FRAME *f420 = convert_to_420(frame, meta);
-                if (d28_yuv_write_seq(outfile, f420->planes) < 0) {
+                if (d29_yuv_write_seq(outfile, f420->planes) < 0) {
                     DSV_ERROR(("failed to write frame (ID %u, actual %u)", frameno, dec_frameno));
                 }
-                d28_frame_ref_dec(f420);
+                d29_frame_ref_dec(f420);
             } else {
-                if (d28_yuv_write_seq(outfile, frame->planes) < 0) {
+                if (d29_yuv_write_seq(outfile, frame->planes) < 0) {
                     DSV_ERROR(("failed to write frame (ID %u, actual %u)", frameno, dec_frameno));
                 }
             }
@@ -508,16 +513,16 @@ decode(void)
                 fflush(stdout);
             }
             dec_frameno++;
-            d28_frame_ref_dec(frame);
+            d29_frame_ref_dec(frame);
         }
     }
     if (verbose) {
         printf("\n");
     }
     DSV_INFO(("freeing decoder"));
-    d28_dec_free(&dec);
+    d29_dec_free(&dec);
     if (meta) {
-        d28_free(meta);
+        d29_free(meta);
     }
     if (opts.inp[0] != USE_STDIO_CHAR) {
         fclose(inpfile);
@@ -551,9 +556,9 @@ main(int argc, char **argv)
     opts.inp = standard;
     opts.out = standard;
 
-    d28_set_log_level(DSV_LEVEL_WARNING);
+    d29_set_log_level(DSV_LEVEL_WARNING);
     ret = startup(argc, argv);
-    /* d28_set_log_level(DSV_LEVEL_DEBUG); */
-    d28_memory_report();
+    /* d29_set_log_level(DSV_LEVEL_DEBUG); */
+    d29_memory_report();
     return ret;
 }

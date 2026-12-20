@@ -32,7 +32,7 @@ extern "C" {
 #define DSV_FOURCC_1     'S'
 #define DSV_FOURCC_2     'V'
 #define DSV_FOURCC_3     '2'
-#define DSV_VERSION_MINOR 8
+#define DSV_VERSION_MINOR 9
 
 /* B.1.1 Packet Type */
 #define DSV_PT_META 0x00
@@ -66,7 +66,8 @@ extern "C" {
 #define DSV_ROUND_POW2(x, pwr) (((unsigned)(x) + ((unsigned) 1 << (pwr)) - (unsigned) 1) & ~(((unsigned) 1 << (pwr)) - (unsigned) 1))
 #define DSV_UDIV_ROUND_UP(a,b) (((a) + (b) - 1) / (b))
 #define DSV_UDIV_ROUND(a,b) (((a) + ((b) / 2)) / (b))
-#define DSV_UAVG4(a, b, c, d) ((unsigned) ((a) + (b) + (c) + (d) + 2) >> 2)
+#define DSV_SUM4(a, b, c, d) ((a) + (b) + (c) + (d))
+#define DSV_UAVG4(a, b, c, d) ((unsigned) (DSV_SUM4(a, b, c, d) + 2) >> 2)
 #define DSV_SIGNOF(x) (((x) > 0) - ((x) < 0))
 
 #define DSV_S2U(v) ((unsigned) ((2 * (v)) ^ ((v) < 0 ? ~0 : 0)))
@@ -178,7 +179,9 @@ typedef struct {
 #define DSV_RINGING_STAT  2
 #define DSV_MODE_STAT     3
 #define DSV_EPRM_STAT     4
-#define DSV_MAX_STAT      5
+#define DSV_MVX_FLAG_STAT 5
+#define DSV_MVY_FLAG_STAT 6
+#define DSV_MAX_STAT      7
 #define DSV_ONE_MARKER    0 /* a one will mark the end of the RLE */
 #define DSV_ZERO_MARKER   1 /* a zero will mark the end of the RLE */
 
@@ -255,14 +258,9 @@ extern void dsv_frame_ref_dec(DSV_FRAME *frame);
 
 extern void dsv_frame_copy(DSV_FRAME *dst, DSV_FRAME *src);
 extern void dsv_ds2x_frame(DSV_FRAME *dst, DSV_FRAME *src);
-extern void dsv_ds2x_frame_luma(DSV_FRAME *dest, DSV_FRAME *src);
 
 extern DSV_FRAME *dsv_clone_frame(DSV_FRAME *f, int border);
 extern DSV_FRAME *dsv_extend_frame(DSV_FRAME *frame);
-extern DSV_FRAME *dsv_extend_frame_luma(DSV_FRAME *frame);
-
-/* fills plane struct at (x, y), no error/bounds checking */
-extern void dsv_plane_xy(DSV_FRAME *f, DSV_PLANE *out, int c, int x, int y);
 
 typedef struct {
     DSV_META *vidmeta;
@@ -279,6 +277,9 @@ typedef struct {
     /* number of blocks horizontally and vertically in the image */
     int nblocks_h;
     int nblocks_v;
+    /* maximum number of DSV_MIN_BLOCK_SIZE motion blocks that can be in a video */
+    int max_blocks_h;
+    int max_blocks_v;
 
     int temporal_mc; /* temporal motion compensation state */
     int lossless;
@@ -289,6 +290,9 @@ typedef struct {
      * 1st bit: 0 = no reserved bits, 1 = has reserved bits
      * last 15 bits: reserved bits
      */
+    /* optional coding modes */
+#define DSV_ADV_MV_CODING_BIT (1 << 0)
+#define DSV_ADAPTIVE_OBMC_BIT (1 << 1)
     int reserved;
 } DSV_PARAMS;
 

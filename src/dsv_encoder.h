@@ -71,6 +71,8 @@ typedef struct {
     int var_err;
     int tot_ivar;
     int tot_var;
+    int tot_active_var;
+    int intra_pct;
 } DSV_ME_STATS;
 
 typedef struct {
@@ -80,6 +82,7 @@ typedef struct {
 
     int gop; /* GOP (Group of Pictures) length */
 
+    int do_adaptive_obmc; /* use adaptive overlapped block motion compensation */
     int do_chroma_me; /* use chroma information in motion estimation */
     int do_scd; /* scene change detection */
     int do_temporal_aq; /* toggle temporal adaptive quantization for I frames */
@@ -116,6 +119,7 @@ typedef struct {
     int min_quality;
     int max_quality;
     int min_I_frame_quality;
+    int max_I_frame_quality;
     int prev_I_frame_quality;
 
     int intra_pct_thresh; /* 0-100% */
@@ -155,6 +159,8 @@ typedef struct {
         unsigned qpy; /* total quarter-pel motion vectors (Y dir) */
         unsigned ifnum; /* number of filtered I frames */
         unsigned pfnum; /* number of filtered P frames */
+        unsigned lbnum; /* number of frames with large block size */
+        unsigned sbnum; /* number of frames with small block size */
     } stats;
 
     /* used internally */
@@ -169,10 +175,13 @@ typedef struct {
     int avg_P_frame_q;
     int prev_complexity;
     int curr_complexity;
+    int curr_trackability;
+    int curr_active_var;
     int curr_avgmot;
     int curr_settled;
     int curr_settlederr;
     int prev_chaos;
+    int prev_static;
     int prev_la; /* previous average frame luma */
     int motion_chaos;
     int motion_static;
@@ -185,17 +194,19 @@ typedef struct {
     int prev_link;
     int force_metadata;
 
-    struct DSV_STAB_ACC {
-        int32_t x;
-        int32_t y;
-    } *stability;
+    /***** these are allocated to support block sizes switching within a GOP *****/
+    int32_t *stab_map;
+    uint8_t *diff_map;
+    uint8_t *loss_map;
+    unsigned curr_h_scale; /* 0 or 1 bit left shift to go from current resolution to grid resolution */
+    unsigned curr_v_scale;
+    /********************/
+
     unsigned refresh_ctr;
     unsigned transform_buf_sz;
     DSV_SBC *transform_buf;
     uint8_t *blockdata;
     uint8_t *sb_facs;
-    uint8_t *changemap;
-    uint8_t *loss_map;
     unsigned total_loss;
 
     DSV_FNUM prev_gop;
@@ -205,6 +216,7 @@ typedef struct {
     int pframes_since_iframe;
 
     DSV_ME_STATS mes;
+    DSV_MV global_motion;
 } DSV_ENCODER;
 
 extern void dsv_enc_init(DSV_ENCODER *enc);
@@ -226,12 +238,23 @@ typedef struct {
     DSV_FRAME *ogr[DSV_MAX_PYRAMID_LEVELS + 1]; /* original reference frame */
     DSV_MV *mvf[DSV_MAX_PYRAMID_LEVELS + 1];
     DSV_MV *ref_mvf;
+    DSV_PARAMS *ref_params;
     DSV_MV mv_bank[128];
     int n_mv_bank_used;
+#define DSV_MV_CACHE_BITS 10
+#define DSV_MV_CACHE_SIZE (1 << DSV_MV_CACHE_BITS)
+    struct {
+        int x[DSV_MV_CACHE_SIZE];
+        int y[DSV_MV_CACHE_SIZE];
+        unsigned score[DSV_MV_CACHE_SIZE];
+    } mv_cache; /* for scorekeeping */
     DSV_ENCODER *enc;
     int prev_quant;
     int avg_quant;
     DSV_ME_STATS *mes;
+    DSV_MV *global_motion;
+    DSV_FMETA *fm;
+    unsigned rdo_iquant[3][5]; /* NOTE: 5 is log2(DSV_MAX_BLOCK_SIZE). index 0 is for luma, index 1 & 2 are for chroma */
 } DSV_HME;
 
 extern void dsv_hme(DSV_HME *hme);

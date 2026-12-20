@@ -25,10 +25,6 @@
 #define LVL1     (MAXLVL - 1) /* highest freq */
 #define LVL2     (MAXLVL - 2) /* second highest freq */
 #define LVL3     (MAXLVL - 3) /* third highest freq */
-#define NSUBBAND 4 /* 0 = LL, 1 = LH, 2 = HL, 3 = HH */
-#define LH       1
-#define HL       2
-#define HH       3
 
 #define RUN_BITS 24
 
@@ -38,8 +34,8 @@ subband(int level, int sub, int w, int h)
 {
     int offset = 0;
     int shift = MAXLVL - level;
-    DSV_ASSERT(shift >= 0);
 
+    DSV_ASSERT(shift >= 0);
     if (sub & 1) { /* L */
         offset += DSV_ROUND_SHIFT(w, shift);
     }
@@ -65,18 +61,22 @@ dsv_spatial_psy_factor(DSV_PARAMS *p, int subband)
 {
     int scale, lo, hi;
     /* between CIF and FHD */
-    if (subband == LH) {
-        lo = DSV_UDIV_ROUND_UP(352, p->blk_w);
-        hi = DSV_UDIV_ROUND_UP(1920, p->blk_w);
-        scale = p->nblocks_h;
-    } else if (subband == HL) {
-        lo = DSV_UDIV_ROUND_UP(288, p->blk_h);
-        hi = DSV_UDIV_ROUND_UP(1080, p->blk_h);
-        scale = p->nblocks_v;
-    } else {
-        lo = DSV_UDIV_ROUND_UP(352, p->blk_w) * DSV_UDIV_ROUND_UP(288, p->blk_h);
-        hi = DSV_UDIV_ROUND_UP(1920, p->blk_w) * DSV_UDIV_ROUND_UP(1080, p->blk_h);
-        scale = p->nblocks_h * p->nblocks_v;
+    switch (subband) {
+        case DSV_SUBBAND_LH:
+            lo = DSV_UDIV_ROUND_UP(352, p->blk_w);
+            hi = DSV_UDIV_ROUND_UP(1920, p->blk_w);
+            scale = p->nblocks_h;
+            break;
+        case DSV_SUBBAND_HL:
+            lo = DSV_UDIV_ROUND_UP(288, p->blk_h);
+            hi = DSV_UDIV_ROUND_UP(1080, p->blk_h);
+            scale = p->nblocks_v;
+            break;
+        default:
+            lo = DSV_UDIV_ROUND_UP(352, p->blk_w) * DSV_UDIV_ROUND_UP(288, p->blk_h);
+            hi = DSV_UDIV_ROUND_UP(1920, p->blk_w) * DSV_UDIV_ROUND_UP(1080, p->blk_h);
+            scale = p->nblocks_h * p->nblocks_v;
+            break;
     }
     scale = MAX(0, scale - lo);
     scale = (scale << 7) / MAX(hi - lo, 1);
@@ -86,12 +86,8 @@ dsv_spatial_psy_factor(DSV_PARAMS *p, int subband)
 extern int
 dsv_lfquant(DSV_FMETA *fm, int q)
 {
-    int psyfac;
-
-    psyfac = dsv_spatial_psy_factor(fm->params, HH);
-
-    q -= (q * psyfac >> (7 + (fm->isP ? 1 : 3)));
     q = MAX(q / 2, 2);
+    q -= (q * fm->psyfac[DSV_SUBBAND_HH] >> (7 + (fm->isP ? 1 : 3)));
     /* prevent important lower level coefficients from getting destroyed */
     if (fm->cur_plane) {
         if (q > 256) {
@@ -108,19 +104,17 @@ dsv_hfquant(DSV_FMETA *fm, int q, int s, int l)
     int psyq, psyfac, chroma;
 
     chroma = (fm->cur_plane != 0);
-    psyfac = dsv_spatial_psy_factor(fm->params, s);
+    psyfac = fm->psyfac[s];
 
-    q /= 2;
-
+    q = MAX(q / 2, 2);
     psyq = q * psyfac >> (7 + (fm->isP ? 0 : 1));
 
     if (chroma) {
         /* reduce based on subsampling */
-        int tl;
-        tl = l - 2;
-        if (s == LH) {
+        int tl = l - 2;
+        if (s == DSV_SUBBAND_LH) {
             tl += DSV_FORMAT_H_SHIFT(fm->params->vidmeta->subsamp);
-        } else if (s == HL) {
+        } else if (s == DSV_SUBBAND_HL) {
             tl += DSV_FORMAT_V_SHIFT(fm->params->vidmeta->subsamp);
         }
         q = (q * 6) / MAX(4 - tl, 1);
@@ -133,21 +127,21 @@ dsv_hfquant(DSV_FMETA *fm, int q, int s, int l)
         }
     }
     if (fm->isP) {
-        int div = 16;
+        int reduce = 0;
         if (l == LVL3) {
             q = q * 3 / 2;
         }
         if (l != LVL1) {
-            div += dsv_flb2(psyfac / 16) >> (5 + l);
+            reduce = dsv_flb2(psyfac / 16) >> (5 + l);
         }
-        return MAX(q * 4 / div, DSV_MINQUANT);
+        return MAX(q * 4 / (16 + reduce), DSV_MINQUANT);
     }
-    if (s == HH) { /* quantize HH more */
+    if (s == DSV_SUBBAND_HH) { /* quantize HH more */
         q *= (l * 2 + 1);
     }
     q += q * l / 4;
     if (!chroma) {
-        q = (q * (l * 3 + 3)) / 8;
+        q = (q * (l * 3 + 4)) / 8;
     } else {
         q /= 4;
     }
@@ -204,18 +198,18 @@ static int
 quantLUMA_INTRA(int v, int q)
 {
     if (v < 0) {
-        return -((-v) + ((q * 3 + 4) >> 3)) / (2 * q);
+        return -((-v) + (q * 3 / 8)) / (2 * q);
     }
-    return (v + ((q * 3 + 4) >> 3)) / (2 * q);
+    return (v + (q * 3 / 8)) / (2 * q);
 }
 
 static int
 quantCHROMA(int v, int q)
 {
     if (v < 0) {
-        return -((-v) + ((q * 3 + 2) >> 2)) / (2 * q);
+        return -((-v) + (q * 3 / 4)) / (2 * q);
     }
-    return (v + ((q * 3 + 2) >> 2)) / (2 * q);
+    return (v + (q * 3 / 4)) / (2 * q);
 }
 
 static int
@@ -244,6 +238,7 @@ quantSUB_P(int v, int q, int sub, int subfac)
 
 #define dequantU(v, q) ((v) * 2 * (q)) /* uniform */
 #define dequantDZ(v, q) ((q) * ((v) * 2 + ((v) >= 0 ? 1 : -1))) /* deadzone */
+
 #define dequant(v, q, isP) (isP ? dequantDZ(v,q) : dequantU(v,q))
 
 #define PUTV(bs, v)  (dsv_bs_put_nrice(bs, v, &vk, &vavg))
@@ -297,7 +292,7 @@ hzcc_enc(DSV_BS *bs, DSV_SBC *src, int w, int h, int q, DSV_FMETA *fm)
             sw = dimat(l, w);
             sh = dimat(l, h);
             /* C.2.4 Higher Level Subbands */
-            for (s = 1; s < NSUBBAND; s++) {
+            for (s = 1; s < DSV_SUBBAND_MAX; s++) {
                 o = subband(l, s, w, h);
 
                 srcp = src + o;
@@ -309,8 +304,6 @@ hzcc_enc(DSV_BS *bs, DSV_SBC *src, int w, int h, int q, DSV_FMETA *fm)
                             PUTV(bs, v);
                             run = -1;
                             nruns++;
-                        } else {
-                            srcp[x] = 0;
                         }
                         run++;
                     }
@@ -353,7 +346,7 @@ hzcc_enc(DSV_BS *bs, DSV_SBC *src, int w, int h, int q, DSV_FMETA *fm)
             psyI = (fm->params->do_psy & DSV_PSY_I_VISUAL_MASKING);
             psyP = (fm->params->do_psy & DSV_PSY_P_VISUAL_MASKING);
             /* C.2.4 Higher Level Subbands */
-            for (s = 1; s < NSUBBAND; s++) {
+            for (s = 1; s < DSV_SUBBAND_MAX; s++) {
                 int par;
                 DSV_SBC *parent;
 
@@ -378,13 +371,11 @@ hzcc_enc(DSV_BS *bs, DSV_SBC *src, int w, int h, int q, DSV_FMETA *fm)
                         int varr = sbfacrow[vx >> DSV_BLOCK_INTERP_P];
 
                         if (isP) {
-                            if (fm->cur_plane) {
-                                v = quantDZ(srcp[x], tmq);
-                            } else if (psyP) {
+                            if (psyP && !fm->cur_plane) {
                                 if (flags & DSV_IS_SIMCMPLX) {
-                                    v = quantSUB_P(srcp[x], tmq, tmq >> 2, varr);
+                                    v = quantSUB_P(srcp[x], tmq, tmq / 4, varr);
                                 } else {
-                                    v = quantSUB_P(srcp[x], tmq, -(tmq >> 2), varr);
+                                    v = quantSUB_P(srcp[x], tmq, -tmq / 4, varr);
                                 }
                             } else {
                                 v = quantDZ(srcp[x], tmq);
@@ -496,7 +487,7 @@ hzcc_dec(DSV_BS *bs, unsigned bufsz, DSV_COEFS *dst, int q, DSV_FMETA *fm)
             sw = dimat(l, w);
             sh = dimat(l, h);
             /* C.2.4 Higher Level Subband Dequantization */
-            for (s = 1; s < NSUBBAND; s++) {
+            for (s = 1; s < DSV_SUBBAND_MAX; s++) {
                 o = subband(l, s, w, h);
                 outp = out + o;
                 for (y = 0; y < sh; y++) {
@@ -553,7 +544,7 @@ hzcc_dec(DSV_BS *bs, unsigned bufsz, DSV_COEFS *dst, int q, DSV_FMETA *fm)
             dby = (fm->params->nblocks_v << DSV_BLOCK_INTERP_P) / sh;
             qp = q;
             /* C.2.4 Higher Level Subband Dequantization */
-            for (s = 1; s < NSUBBAND; s++) {
+            for (s = 1; s < DSV_SUBBAND_MAX; s++) {
                 int par;
                 par = subband(l - 1, s, w, h);
                 o = subband(l, s, w, h);

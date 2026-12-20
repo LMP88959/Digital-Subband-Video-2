@@ -132,7 +132,7 @@ static struct PARAM enc_params[] = {
     { "aspect_den", 1, 1, (1 << 24), NULL,
             "aspect ratio denominator of input video. 1 = default",
             "only used as metadata for playback"},
-    { "ipct", 50, 0, 100, NULL,
+    { "ipct", 33, 0, 100, NULL,
             "approximate percentage threshold of intra blocks in an inter frame after which it is simply made into an intra frame. 50 = default",
             "can be used as a sort of scene change detection alternative if SCD is disabled"},
     { "pyrlevels", 0, 0, DSV_MAX_PYRAMID_LEVELS, NULL,
@@ -161,6 +161,9 @@ static struct PARAM enc_params[] = {
             "use it to limit the CRF/ABR rate control algorithm"},
     { "iminqp", -1, -1, 100, pct_to_qual,
             "minimum quality for intra frames. -1 = auto, -1 = default",
+            "use it to limit the CRF/ABR rate control algorithm"},
+    { "imaxqp", -1, -1, 100, pct_to_qual,
+            "maximum quality for intra frames. -1 = auto, -1 = default",
             "use it to limit the CRF/ABR rate control algorithm"},
     { "stabref", 0, 0, INT_MAX, NULL,
             "period (in # of frames) to refresh the stability block tracking. 0 = auto-determine. 0 = default",
@@ -217,6 +220,9 @@ static struct PARAM enc_params[] = {
     { "chromame", 1, 0, 1, NULL,
             "use chroma information in motion estimation, 0 = disabled, 1 = enabled, 1 = default",
             "slight encoding speed hit for slight increase in compression"},
+    { "obmc", 1, 0, 1, NULL,
+            "use adaptive overlapped block motion compensation, 0 = disabled, 1 = enabled, 1 = default",
+            "slight encoding/decoding speed hit for significant increase in compression / quality"},
     { "filterstr", DSV_DEF_FILTER_STR, DSV_MIN_FILTER_STR, DSV_MAX_FILTER_STR, NULL,
             "filtering strength offset. -3 -> 3. Negative values result in less filtering, positive results in more filtering. 0 = default amount of filtering",
             "this applies to the in-loop inter frame filtering."},
@@ -576,8 +582,14 @@ encode(void)
     md.aspect_den = get_optval(enc_params, "aspect_den");
     md.filter_strength = get_optval(enc_params, "filterstr");
     md.colorspace = get_optval(enc_params, "colorspace");
+
+    md.reserved = 0;
+
     if (get_optval(enc_params, "fullrange")) {
         md.colorspace |= DSV_COLORSPACE_FULLRANGE;
+    }
+    if (md.colorspace != DSV_COLORSPACE_UNDEF) {
+        md.reserved |= DSV_META_COLORSPACE_BIT;
     }
 
     if (opts.inp[0] == USE_STDIO_CHAR) {
@@ -680,45 +692,58 @@ encode(void)
     enc.min_quality = get_optval(enc_params, "minqp");
     enc.max_quality = get_optval(enc_params, "maxqp");
     enc.min_I_frame_quality = get_optval(enc_params, "iminqp");
+    enc.max_I_frame_quality = get_optval(enc_params, "imaxqp");
     switch (enc.rc_mode) {
         case DSV_RATE_CONTROL_CRF:
             if (enc.min_quality < 0) {
-                enc.min_quality = enc.quality - DSV_USER_QUAL_TO_RC_QUAL(5);
-            }
-            if (enc.min_I_frame_quality < 0) {
-                enc.min_I_frame_quality = enc.quality - DSV_USER_QUAL_TO_RC_QUAL(5);
+                enc.min_quality = 0;
             }
             if (enc.max_quality < 0) {
                 enc.max_quality = DSV_RC_QUAL_MAX;
+            }
+            if (enc.min_I_frame_quality < 0) {
+                int sqr = enc.quality * enc.quality / (8 * DSV_RC_QUAL_MAX);
+                enc.min_I_frame_quality = MAX(enc.quality - sqr, DSV_USER_QUAL_TO_RC_QUAL(15));
+            }
+            if (enc.max_I_frame_quality < 0) {
+                int sqr = enc.quality * enc.quality / (8 * DSV_RC_QUAL_MAX);
+                enc.max_I_frame_quality = MAX(enc.quality + sqr, DSV_USER_QUAL_TO_RC_QUAL(15));
             }
             break;
         case DSV_RATE_CONTROL_ABR:
             if (enc.min_quality < 0) {
                 enc.min_quality = 0;
             }
+            if (enc.max_quality < 0) {
+                enc.max_quality = DSV_RC_QUAL_MAX;
+            }
             if (enc.min_I_frame_quality < 0) {
                 enc.min_I_frame_quality = DSV_USER_QUAL_TO_RC_QUAL(5);
             }
-            if (enc.max_quality < 0) {
-                enc.max_quality = DSV_RC_QUAL_MAX;
+            if (enc.max_I_frame_quality < 0) {
+                enc.max_I_frame_quality = DSV_RC_QUAL_MAX;
             }
             break;
         default:
             if (enc.min_quality < 0) {
                 enc.min_quality = 0;
             }
+            if (enc.max_quality < 0) {
+                enc.max_quality = DSV_RC_QUAL_MAX;
+            }
             if (enc.min_I_frame_quality < 0) {
                 enc.min_I_frame_quality = DSV_USER_QUAL_TO_RC_QUAL(5);
             }
-            if (enc.max_quality < 0) {
-                enc.max_quality = DSV_RC_QUAL_MAX;
+            if (enc.max_I_frame_quality < 0) {
+                enc.max_I_frame_quality = DSV_RC_QUAL_MAX;
             }
             break;
     }
 
     enc.min_quality = CLAMP(enc.min_quality, 0, DSV_RC_QUAL_MAX);
-    enc.min_I_frame_quality = CLAMP(enc.min_I_frame_quality, 0, DSV_RC_QUAL_MAX);
     enc.max_quality = CLAMP(enc.max_quality, 0, DSV_RC_QUAL_MAX);
+    enc.min_I_frame_quality = CLAMP(enc.min_I_frame_quality, 0, DSV_RC_QUAL_MAX);
+    enc.max_I_frame_quality = CLAMP(enc.max_I_frame_quality, 0, DSV_RC_QUAL_MAX);
 
     enc.pyramid_levels = get_optval(enc_params, "pyrlevels");
     enc.stable_refresh = get_optval(enc_params, "stabref");
@@ -735,6 +760,7 @@ encode(void)
     enc.do_intra_filter = get_optval(enc_params, "ifilter");
     enc.do_inter_filter = get_optval(enc_params, "pfilter");
     enc.do_chroma_me = get_optval(enc_params, "chromame");
+    enc.do_adaptive_obmc = get_optval(enc_params, "obmc");
     enc.frame_callback = NULL;
 
     frno = get_optval(enc_params, "sfr");
@@ -915,6 +941,7 @@ end_of_stream:
                             stat2 / 10, stat2 % 10);
                 }
             }
+            printf("frame block sizes (large/small): %u/%u\n", enc.stats.lbnum, enc.stats.sbnum);
         }
     }
 
