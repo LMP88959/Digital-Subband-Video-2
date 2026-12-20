@@ -1,9 +1,9 @@
 # Digital-Subband-Video-2
 ------
 
-<h2 align="center">As of August 29, 2026 the DSV2 bitstream is frozen (v2.8)</h1>
+<h2 align="center">As of Dec 20, 2026 the DSV2.9 bitstream is frozen</h1>
 <p align="center">
-<img width="300" height="300" src="https://github.com/user-attachments/assets/ec4022d6-c60a-408f-979e-5845086f553a">
+<img width="300" height="300" src="https://github.com/user-attachments/assets/899a3fd0-2bfe-45c8-9cdf-703cd015198c">
 </p>
 
 DSV2 is a lossy/lossless video codec using wavelets and block-based motion compensation.
@@ -31,7 +31,10 @@ DSV2:
 
 
 
-https://github.com/user-attachments/assets/37283f25-4ca7-4587-aee6-5b619301b8d0
+
+
+https://github.com/user-attachments/assets/f1b20c70-1ff0-4720-ae5c-0bdcd2f07187
+
 
 
 
@@ -225,7 +228,10 @@ DSV2:
 
 
 
-https://github.com/user-attachments/assets/fb0b414c-4ff1-4ab6-a823-e205f358f09e
+
+
+https://github.com/user-attachments/assets/df5279fc-cf5b-4b3e-98e1-289dea0af6be
+
 
 
 
@@ -248,7 +254,10 @@ DSV2:
 
 
 
-https://github.com/user-attachments/assets/0f66f580-60f9-4d54-b19a-c8dc9a9cbf1d
+
+
+https://github.com/user-attachments/assets/cb9366c1-10bd-4aeb-aa55-3afdea0fb9c7
+
 
 
 
@@ -269,11 +278,15 @@ x264 (encoded via ffmpeg with `-c:v libx264 -preset superfast -crf 29.8 -refs 1 
 https://github.com/user-attachments/assets/a59c4027-4d6e-4b82-929b-4e344ca931d8
 
 DSV2:
-(Note this video here had to be re-encoded to fit under 10MB. I re-encoded with x264 CRF 22 with the veryslow preset)
+(Note this video here had to be re-encoded to fit under 10MB. I re-encoded with x264 CRF 22.5 with the veryslow preset)
+
+https://github.com/user-attachments/assets/203bdba3-a9c3-4a21-8823-3d2b634546cb
 
 
 
 
-https://github.com/user-attachments/assets/1d97509c-e643-4443-96f9-b50f4cc20e7c
+
+
+
 
 
