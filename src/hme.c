@@ -965,7 +965,7 @@ test_subblock_intra_y(DSV_HME *hme, DSV_MV *mv,
         uint8_t *src_ptr, int src_stride, int nochange,
         int bw, int bh,
         unsigned vars[N_SUBVARS], unsigned avgs[N_SUBVARS],
-        unsigned inter_energy[N_SUBVARS], unsigned avgs_ref[N_SUBVARS])
+        unsigned inter_energy[4], unsigned avgs_ref[N_SUBVARS])
 {
     int f, g, sbw, sbh, sub_id;
     unsigned err_sub = 0, err_src = 0, err_inter = 0;
