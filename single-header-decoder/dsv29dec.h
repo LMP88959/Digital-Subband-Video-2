@@ -4113,6 +4113,7 @@ d29_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
     }
     do_filter = bs_get_bit(&bs);
     quant = bs_get_bits(&bs, DSV_MAX_QP_BITS);
+    d->quant = quant;
     p->lossless = (quant == 1);
     if (bs_get_bit(&bs)) {
         p->reserved = bs_get_bits(&bs, 15);
