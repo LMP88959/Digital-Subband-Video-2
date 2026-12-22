@@ -74,7 +74,7 @@ fastavg(uint8_t *a, int as, int w, int h)
 #define FILTER_EDGE(ptr, stride, tE, tF, r)                                \
     do {                                                                   \
         int i2, i1, i0, e0, e1, e2, avg;                                   \
-        int d0e, d0i, d1e, d1i, d2e, d2i;                                  \
+        int d0e, d0i, d1e, d1i, d2e, d2i, m, n1, n0, ni;                   \
         uint8_t *curp = ptr;                                               \
                                                                            \
         e2 = curp[-3 * (stride)];                                          \
@@ -92,16 +92,19 @@ fastavg(uint8_t *a, int as, int w, int h)
         d1i = i1 - avg;                                                    \
         d2e = e2 - avg;                                                    \
         d2i = i2 - avg;                                                    \
-        if (d0e < (tE) && -d0e < (tE) &&                                   \
-            d0i < (tE) && -d0i < (tE) &&                                   \
-            d1e < (tF) && -d1e < (tF) &&                                   \
-            d1i < (tF) && -d1i < (tF) &&                                   \
-            d2e < (tF) && -d2e < (tF) &&                                   \
-            d2i < (tF) && -d2i < (tF)) {                                   \
-            curp[-2 * (stride)] = (4 * e1 + 2 * e2 + i0 + e0 + r) >> 3;    \
-            curp[-1 * (stride)] = (2 * (i0 + e0 + e1) + i1 + e2 + r) >> 3; \
-            curp[ 0 * (stride)] = (2 * (i1 + i2 + e1) + e0 + i0 + r) >> 3; \
-        }                                                                  \
+        /* no branch; can't predict */                                     \
+        m = -((d0e < (tE)) & (-d0e < (tE)) &                               \
+              (d0i < (tE)) & (-d0i < (tE)) &                               \
+              (d1e < (tF)) & (-d1e < (tF)) &                               \
+              (d1i < (tF)) & (-d1i < (tF)) &                               \
+              (d2e < (tF)) & (-d2e < (tF)) &                               \
+              (d2i < (tF)) & (-d2i < (tF)));                               \
+        n1 = (4 * e1 + 2 * e2 + i0 + e0 + r) >> 3;                         \
+        n0 = (2 * (i0 + e0 + e1) + i1 + e2 + r) >> 3;                      \
+        ni = (2 * (i1 + i2 + e1) + e0 + i0 + r) >> 3;                      \
+        curp[-2 * (stride)] = e1 + ((n1 - e1) & m);                        \
+        curp[-1 * (stride)] = e0 + ((n0 - e0) & m);                        \
+        curp[ 0 * (stride)] = i0 + ((ni - i0) & m);                        \
     } while (0)
 
 
@@ -719,6 +722,28 @@ cpyblk(uint8_t *dec, uint8_t *ref, int dw, int rw, int w, int h)
     }
 }
 
+#define BF_SHIFT  (DSV_HP_SHF + 1)
+#define BF_MULADD (1 << DSV_HP_SHF)
+
+/* filter & linear blend as one 4 tap filter; constant for whole block */
+static void
+qp_taps(int *k, int frac, int smooth)
+{
+    int in = smooth ? 19 : 20;
+    int out = smooth ? -3 : -4;
+    int fmul = (frac & 1) ? 1 : frac;
+
+    k[0] = out * fmul;
+    k[1] = in * fmul;
+    k[2] = in * fmul;
+    k[3] = out * fmul;
+    if (!(frac & 2)) {
+        k[1] += BF_MULADD * (2 - frac);
+    } else {
+        k[2] += BF_MULADD * (frac - 2);
+    }
+}
+
 static void
 luma_qp(uint8_t *dec, int ds,
         uint8_t *ref, int rs,
@@ -727,102 +752,49 @@ luma_qp(uint8_t *dec, int ds,
 {
     int16_t tbuf[(DSV_MAX_OBMC_SIZE + 3) * DSV_MAX_OBMC_SIZE];
     int16_t *tmp;
-    int x, y, a, b, c, d, f, large_mv, dqtx, dqty;
-#define BF_SHIFT  (DSV_HP_SHF + 1)
-#define BF_MULADD (1 << DSV_HP_SHF)
+    int x, y, large_mv, k[4], k0, k1, k2, k3;
     tmp = tbuf;
 
     large_mv = abs(dx) >= 8 || abs(dy) >= 8;
     dx &= 3;
     dy &= 3;
-    /* large motion OR half-pel OR (temporal MC flag % 2) gets the smoother filter */
-    dqtx = large_mv || !(dx & 1) || (tmc & 1);
-    dqty = large_mv || !(dy & 1) || (tmc & 1);
 
     /* subpixel filtering is done with two different filters for each direction:
      * A - less sharp
      * B - more sharp
      *
+     * large motion OR half-pel OR (temporal MC flag % 2) gets the smoother filter
+     *
      * temporal MC allows alternating between sightly sharper and softer filters
      * every frame which generally averages out to a better approximation over
      * longer subpel motion sequences.
      */
+    qp_taps(k, dx, large_mv || !(dx & 1) || (tmc & 1));
+    k0 = k[0];
+    k1 = k[1];
+    k2 = k[2];
+    k3 = k[3];
     for (y = 0; y < bh + 3; y++) {
         for (x = 0; x < bw; x++) {
-            a = ref[x + 0];
-            b = ref[x + 1];
-            c = ref[x + 2];
-            d = ref[x + 3];
-            if (dqtx) {
-                f = DSV_HPF_A(a, b, c, d);
-            } else {
-                f = DSV_HPF_B(a, b, c, d);
-            }
-#if 1
-            /* linear blend */
-            switch (dx) {
-                case 0:
-                    tmp[x] = (BF_MULADD * 2 * b + BF_MULADD) >> BF_SHIFT;
-                    break;
-                case 1:
-                    tmp[x] = (f + BF_MULADD * b + BF_MULADD) >> BF_SHIFT;
-                    break;
-                case 2:
-                    tmp[x] = (f * 2 + BF_MULADD) >> BF_SHIFT;
-                    break;
-                case 3:
-                    tmp[x] = (f + BF_MULADD * c + BF_MULADD) >> BF_SHIFT;
-                    break;
-            }
-#else
-            /* equivalent to above, it's slower but code is more concise */
-            if (dx & 2) {
-                tmp[x] = (f * (4 - dx) + BF_MULADD * c * (dx - 2) + BF_MULADD) >> BF_SHIFT;
-            } else {
-                tmp[x] = (f * dx + BF_MULADD * b * (2 - dx) + BF_MULADD) >> BF_SHIFT;
-            }
-#endif
+            tmp[x] = (k0 * ref[x + 0] + k1 * ref[x + 1] +
+                      k2 * ref[x + 2] + k3 * ref[x + 3] + BF_MULADD) >> BF_SHIFT;
         }
         tmp += DSV_MAX_OBMC_SIZE;
         ref += rs;
     }
     tmp -= (bh + 3) * DSV_MAX_OBMC_SIZE;
 
+    qp_taps(k, dy, large_mv || !(dy & 1) || (tmc & 1));
+    k0 = k[0];
+    k1 = k[1];
+    k2 = k[2];
+    k3 = k[3];
     for (y = 0; y < bh; y++) {
         for (x = 0; x < bw; x++) {
-            a = tmp[x + 0 * DSV_MAX_OBMC_SIZE];
-            b = tmp[x + 1 * DSV_MAX_OBMC_SIZE];
-            c = tmp[x + 2 * DSV_MAX_OBMC_SIZE];
-            d = tmp[x + 3 * DSV_MAX_OBMC_SIZE];
-            if (dqty) {
-                f = DSV_HPF_A(a, b, c, d);
-            } else {
-                f = DSV_HPF_B(a, b, c, d);
-            }
-#if 1
-            /* linear blend */
-            switch (dy) {
-                case 0:
-                    dec[x] = clamp_u8((BF_MULADD * 2 * b + BF_MULADD) >> BF_SHIFT);
-                    break;
-                case 1:
-                    dec[x] = clamp_u8((f + BF_MULADD * b + BF_MULADD) >> BF_SHIFT);
-                    break;
-                case 2:
-                    dec[x] = clamp_u8((f * 2 + BF_MULADD) >> BF_SHIFT);
-                    break;
-                case 3:
-                    dec[x] = clamp_u8((f + BF_MULADD * c + BF_MULADD) >> BF_SHIFT);
-                    break;
-            }
-#else
-            /* equivalent to above, it's slower but code is more concise */
-            if (dy & 2) {
-                dec[x] = clamp_u8((f * (4 - dy) + BF_MULADD * c * (dy - 2) + BF_MULADD) >> BF_SHIFT);
-            } else {
-                dec[x] = clamp_u8((f * dy + BF_MULADD * b * (2 - dy) + BF_MULADD) >> BF_SHIFT);
-            }
-#endif
+            dec[x] = clamp_u8((k0 * tmp[x + 0 * DSV_MAX_OBMC_SIZE] +
+                               k1 * tmp[x + 1 * DSV_MAX_OBMC_SIZE] +
+                               k2 * tmp[x + 2 * DSV_MAX_OBMC_SIZE] +
+                               k3 * tmp[x + 3 * DSV_MAX_OBMC_SIZE] + BF_MULADD) >> BF_SHIFT);
         }
         dec += ds;
         tmp += DSV_MAX_OBMC_SIZE;
@@ -832,8 +804,8 @@ luma_qp(uint8_t *dec, int ds,
 /* D.1 Chroma Sub-Pixel Filter */
 static void
 bilinear_sp(
-        uint8_t *dec, int ds,
-        uint8_t *ref, int rs,
+        uint8_t *DSV_RESTRICT dec, int ds,
+        uint8_t *DSV_RESTRICT ref, int rs,
         int w, int h, int dx, int dy, int sh, int sv, int tmc)
 {
     int hf, vf, hbits, vbits;
@@ -1069,24 +1041,16 @@ obmc_blend(int cur, int neigh, unsigned blend_reduce_fac, int shift)
 
     dif = neigh - cur;
     err = abs(dif) >> blend_reduce_fac;
-    return cur + (dif * MIN(err, (1 << shift))) / (1 << shift);
+    dif *= MIN(err, (1 << shift));
+    /* division by (1 << shift); a real one is not vectorizable */
+    return cur + ((dif + ((dif >> 31) & ((1 << shift) - 1))) >> shift);
 }
 
 static void
-obmc_acc_edge_blend(uint16_t *acc, int acc_w,
-                    uint8_t *pred, uint8_t *neigh, int blend_shift, int blend_reduce_fac,
-                    int x0, int y0, int beg, int len, int top, int bot,
-                    int neigh_i, int neigh_j, int bw, int bh, int ox, int oy, int w_w,
-                    uint8_t *wx, uint8_t *wy)
+obmc_acc_edge_blend_n(uint16_t *DSV_RESTRICT dst, uint8_t *src, uint8_t *xweight, uint8_t *yweight, uint8_t *neigh,
+        int acc_w, int w_w, int ylen, int len, int blend_shift, int blend_reduce_fac)
 {
     int i, j;
-    int ylen = bot - top;
-    uint16_t *dst = acc + (x0 + beg) + (y0 + top) * acc_w;
-    uint8_t *src = pred + beg + top * w_w;
-    uint8_t *xweight = wx + beg;
-    uint8_t *yweight = wy + top;
-
-    neigh += ((x0 - neigh_i * bw + ox + beg) + (y0 - neigh_j * bh + oy) * w_w) + top * w_w;
 
     for (j = 0; j < ylen; j++) {
         for (i = 0; i < len; i++) {
@@ -1100,19 +1064,48 @@ obmc_acc_edge_blend(uint16_t *acc, int acc_w,
 }
 
 static void
-obmc_acc_center_blend(uint16_t *acc, int acc_w,
-                      uint8_t *pred, uint8_t *neigh,
-                      uint8_t *weights, int blend_shift, int blend_reduce_fac,
-                      int x0, int y0, int beg, int len, int top, int bot,
-                      int neigh_i, int neigh_j, int bw, int bh, int ox, int oy, int w_w)
+obmc_acc_edge_blend(uint16_t *acc, int acc_w,
+                    uint8_t *pred, uint8_t *neigh, int blend_shift, int blend_reduce_fac,
+                    int x0, int y0, int beg, int len, int top, int bot,
+                    int neigh_i, int neigh_j, int bw, int bh, int ox, int oy, int w_w,
+                    uint8_t *wx, uint8_t *wy)
 {
-    int i, j;
     int ylen = bot - top;
     uint16_t *dst = acc + (x0 + beg) + (y0 + top) * acc_w;
     uint8_t *src = pred + beg + top * w_w;
-    uint8_t *weight = weights + beg + top * w_w;
+    uint8_t *xweight = wx + beg;
+    uint8_t *yweight = wy + top;
 
     neigh += ((x0 - neigh_i * bw + ox + beg) + (y0 - neigh_j * bh + oy) * w_w) + top * w_w;
+
+    /* only these lengths exist besides clipped ones */
+    switch (len) {
+        case 2:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, 2, blend_shift, blend_reduce_fac);
+            break;
+        case 4:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, 4, blend_shift, blend_reduce_fac);
+            break;
+        case 8:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, 8, blend_shift, blend_reduce_fac);
+            break;
+        case 16:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, 16, blend_shift, blend_reduce_fac);
+            break;
+        case 32:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, 32, blend_shift, blend_reduce_fac);
+            break;
+        default:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, len, blend_shift, blend_reduce_fac);
+            break;
+    }
+}
+
+static void
+obmc_acc_center_blend_n(uint16_t *DSV_RESTRICT dst, uint8_t *src, uint8_t *weight, uint8_t *neigh,
+        int acc_w, int w_w, int ylen, int len, int blend_shift, int blend_reduce_fac)
+{
+    int i, j;
 
     for (j = 0; j < ylen; j++) {
         for (i = 0; i < len; i++) {
@@ -1126,15 +1119,47 @@ obmc_acc_center_blend(uint16_t *acc, int acc_w,
 }
 
 static void
-obmc_acc_edge(uint16_t *acc, int acc_w, uint8_t *pred,
-              int x0, int y0, int beg, int len, int top, int bot, int w_w, uint8_t *wx, uint8_t *wy)
+obmc_acc_center_blend(uint16_t *acc, int acc_w,
+                      uint8_t *pred, uint8_t *neigh,
+                      uint8_t *weights, int blend_shift, int blend_reduce_fac,
+                      int x0, int y0, int beg, int len, int top, int bot,
+                      int neigh_i, int neigh_j, int bw, int bh, int ox, int oy, int w_w)
 {
-    int i, j;
     int ylen = bot - top;
     uint16_t *dst = acc + (x0 + beg) + (y0 + top) * acc_w;
     uint8_t *src = pred + beg + top * w_w;
-    uint8_t *xweight = wx + beg;
-    uint8_t *yweight = wy + top;
+    uint8_t *weight = weights + beg + top * w_w;
+
+    neigh += ((x0 - neigh_i * bw + ox + beg) + (y0 - neigh_j * bh + oy) * w_w) + top * w_w;
+
+    /* only these lengths exist besides clipped ones */
+    switch (len) {
+        case 2:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, 2, blend_shift, blend_reduce_fac);
+            break;
+        case 4:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, 4, blend_shift, blend_reduce_fac);
+            break;
+        case 8:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, 8, blend_shift, blend_reduce_fac);
+            break;
+        case 16:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, 16, blend_shift, blend_reduce_fac);
+            break;
+        case 32:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, 32, blend_shift, blend_reduce_fac);
+            break;
+        default:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, len, blend_shift, blend_reduce_fac);
+            break;
+    }
+}
+
+static void
+obmc_acc_edge_n(uint16_t *DSV_RESTRICT dst, uint8_t *src, uint8_t *xweight, uint8_t *yweight,
+        int acc_w, int w_w, int ylen, int len)
+{
+    int i, j;
 
     for (j = 0; j < ylen; j++) {
         for (i = 0; i < len; i++) {
@@ -1147,14 +1172,43 @@ obmc_acc_edge(uint16_t *acc, int acc_w, uint8_t *pred,
 }
 
 static void
-obmc_acc_center(uint16_t *acc, int acc_w, uint8_t *pred, uint8_t *weights,
-                int x0, int y0, int beg, int len, int top, int bot, int w_w)
+obmc_acc_edge(uint16_t *acc, int acc_w, uint8_t *pred,
+              int x0, int y0, int beg, int len, int top, int bot, int w_w, uint8_t *wx, uint8_t *wy)
 {
-    int i, j;
     int ylen = bot - top;
     uint16_t *dst = acc + (x0 + beg) + (y0 + top) * acc_w;
     uint8_t *src = pred + beg + top * w_w;
-    uint8_t *weight = weights + beg + top * w_w;
+    uint8_t *xweight = wx + beg;
+    uint8_t *yweight = wy + top;
+
+    /* only these lengths exist besides clipped ones */
+    switch (len) {
+        case 2:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, 2);
+            break;
+        case 4:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, 4);
+            break;
+        case 8:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, 8);
+            break;
+        case 16:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, 16);
+            break;
+        case 32:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, 32);
+            break;
+        default:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, len);
+            break;
+    }
+}
+
+static void
+obmc_acc_center_n(uint16_t *DSV_RESTRICT dst, uint8_t *src, uint8_t *weight,
+        int acc_w, int w_w, int ylen, int len)
+{
+    int i, j;
 
     for (j = 0; j < ylen; j++) {
         for (i = 0; i < len; i++) {
@@ -1163,6 +1217,38 @@ obmc_acc_center(uint16_t *acc, int acc_w, uint8_t *pred, uint8_t *weights,
         weight += w_w;
         src += w_w;
         dst += acc_w;
+    }
+}
+
+static void
+obmc_acc_center(uint16_t *acc, int acc_w, uint8_t *pred, uint8_t *weights,
+                int x0, int y0, int beg, int len, int top, int bot, int w_w)
+{
+    int ylen = bot - top;
+    uint16_t *dst = acc + (x0 + beg) + (y0 + top) * acc_w;
+    uint8_t *src = pred + beg + top * w_w;
+    uint8_t *weight = weights + beg + top * w_w;
+
+    /* only these lengths exist besides clipped ones */
+    switch (len) {
+        case 2:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, 2);
+            break;
+        case 4:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, 4);
+            break;
+        case 8:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, 8);
+            break;
+        case 16:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, 16);
+            break;
+        case 32:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, 32);
+            break;
+        default:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, len);
+            break;
     }
 }
 
@@ -1440,6 +1526,20 @@ reconstruct(DSV_MV *vecs, DSV_PARAMS *p, int c, DSV_PLANE *resp, DSV_PLANE *pred
 }
 
 static void
+subtract_block(uint8_t *DSV_RESTRICT res, int rs, uint8_t *DSV_RESTRICT pred, int ps, int w, int h)
+{
+    int x, y;
+
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            res[x] = clamp_u8(res[x] - pred[x] + 128);
+        }
+        res += rs;
+        pred += ps;
+    }
+}
+
+static void
 subtract(DSV_MV *vecs, DSV_PARAMS *p, int c, DSV_PLANE *resp, DSV_PLANE *predp)
 {
     int i, j, x, y, bw, bh, sh, sv;
@@ -1493,13 +1593,7 @@ subtract(DSV_MV *vecs, DSV_PARAMS *p, int c, DSV_PLANE *resp, DSV_PLANE *predp)
                             pred += predp->stride;
                         }
                     } else {
-                        for (n = 0; n < bh; n++) {
-                            for (m = 0; m < bw; m++) {
-                                res[m] = clamp_u8(res[m] - pred[m] + 128);
-                            }
-                            res += resp->stride;
-                            pred += predp->stride;
-                        }
+                        subtract_block(res, resp->stride, pred, predp->stride, bw, bh);
                     }
                 }
             }

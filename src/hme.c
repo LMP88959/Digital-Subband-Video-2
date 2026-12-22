@@ -602,13 +602,51 @@ typedef struct {
 } HAAR_REPORT;
 
 static void
+haar_row_n(DSV_SBC *spA, DSV_SBC *spB,
+        DSV_SBC *DSV_RESTRICT ll, DSV_SBC *DSV_RESTRICT lh,
+        DSV_SBC *DSV_RESTRICT hl, DSV_SBC *DSV_RESTRICT hh, int n)
+{
+    int x;
+
+    for (x = 0; x < n; x++) {
+        int s0, s1, d0, d1;
+
+        s0 = spA[2 * x] + spA[2 * x + 1];
+        s1 = spB[2 * x] + spB[2 * x + 1];
+        d0 = spA[2 * x] - spA[2 * x + 1];
+        d1 = spB[2 * x] - spB[2 * x + 1];
+
+        ll[x] = s0 + s1;
+        lh[x] = d0 + d1;
+        hl[x] = s0 - s1;
+        hh[x] = d0 - d1;
+    }
+}
+
+/* block sizes are pow of 2; so are lengths */
+#define MAKE_LEN_CASES(fn, n, args)   \
+    switch (n) {                      \
+        case 1:  fn args(1);  break;  \
+        case 2:  fn args(2);  break;  \
+        case 4:  fn args(4);  break;  \
+        case 8:  fn args(8);  break;  \
+        case 16: fn args(16); break;  \
+        default: fn args(n);  break;  \
+    }
+
+static void
+haar_row(DSV_SBC *spA, DSV_SBC *spB, DSV_SBC *ll, DSV_SBC *lh, DSV_SBC *hl, DSV_SBC *hh, int n)
+{
+#define HAAR_ARGS(z) (spA, spB, ll, lh, hl, hh, z)
+    MAKE_LEN_CASES(haar_row_n, n, HAAR_ARGS)
+}
+
+static void
 haar(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl)
 {
-    int x, y, woff, hoff, ws, hs;
-    int x0, x1, x2, x3;
+    int y, woff, hoff, ws, hs;
     int n2x2_w, n2x2_h;
-    DSV_SBC *sl, *ll, *lh, *hl, *hh;
-    DSV_SBC *spLL, *dpLL, *dpLH, *dpHL, *dpHH;
+    DSV_SBC *spLL;
 
     woff = DSV_ROUND_SHIFT(width, lvl);
     hoff = DSV_ROUND_SHIFT(height, lvl);
@@ -622,59 +660,66 @@ haar(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl)
         return;
     }
     spLL = src;
-    dpLL = dst;
-    dpLH = dst + woff;
-    dpHL = dst + hoff * width;
-    dpHH = dst + woff + hoff * width;
     for (y = 0; y < n2x2_h; y++) {
-        DSV_SBC *spA, *spB;
-
-        sl = spLL;
-        ll = dpLL;
-        lh = dpLH;
-        hl = dpHL;
-        hh = dpHH;
-
-        spA = src;
-        spB = src + width;
-        for (x = 0; x < n2x2_w; x++) {
-            int dc, s0, s1, d0, d1;
-
-            x0 = spA[0];
-            x1 = spA[1];
-            x2 = spB[0];
-            x3 = spB[1];
-
-            s0 = x0 + x1;
-            s1 = x2 + x3;
-            d0 = x0 - x1;
-            d1 = x2 - x3;
-
-            dc = s0 + s1;
-
-            *sl++ = dc; /* LL */
-            *ll++ = dc; /* LL */
-            *lh++ = d0 + d1; /* LH */
-            *hl++ = s0 - s1; /* HL */
-            *hh++ = d0 - d1; /* HH */
-
-            spA += 2;
-            spB += 2;
-        }
+        haar_row(src, src + width, dst, dst + woff, dst + hoff * width, dst + woff + hoff * width, n2x2_w);
+        /* LL is source of next lvl, its row was already read */
+        memcpy(spLL, dst, n2x2_w * sizeof(*dst));
         src += 2 * width;
         spLL += width;
-        dpLL += width;
-        dpLH += width;
-        dpHL += width;
-        dpHH += width;
+        dst += width;
     }
+}
+
+static void
+diff_row(DSV_SBC *DSV_RESTRICT d, uint8_t *a, uint8_t *b, int n)
+{
+    int x;
+
+    for (x = 0; x < n; x++) {
+        d[x] = a[x] - b[x];
+    }
+}
+
+static void
+diff_dc_row(DSV_SBC *DSV_RESTRICT d, uint8_t *a, int dc, int n)
+{
+    int x;
+
+    for (x = 0; x < n; x++) {
+        d[x] = a[x] - dc;
+    }
+}
+
+static void
+subband_energy_n(DSV_SBC *sp, int stride, unsigned lq, unsigned *src, unsigned *rec, int hs, int ws)
+{
+    int x, y;
+    unsigned esrc = 0, erec = 0;
+
+    for (y = 0; y < hs; y++) {
+        for (x = 0; x < ws; x++) {
+            unsigned tmp = abs(sp[x]);
+            esrc += tmp;
+            erec += tmp * lq >> 15;
+        }
+        sp += stride;
+    }
+    *src = esrc;
+    *rec = erec;
+}
+
+static void
+subband_energy(DSV_SBC *sp, int stride, unsigned lq, unsigned *src, unsigned *rec, int hs, int ws)
+{
+#define ENERGY_ARGS(z) (sp, stride, lq, src, rec, hs, z)
+    MAKE_LEN_CASES(subband_energy_n, ws, ENERGY_ARGS)
 }
 
 static void
 haar_energy(DSV_HME *hme, uint8_t *a, int as, uint8_t *b, int bs, int w, int h,
         int intra, HAAR_REPORT *report, int chroma)
 {
-    int lvls, l, s, x, y;
+    int lvls, l, s, y;
     DSV_SBC temp_src[SQR(DSV_MAX_BLOCK_SIZE)];
     DSV_SBC temp_dst[SQR(DSV_MAX_BLOCK_SIZE)];
     unsigned mx, en_src = 0, en_rec = 0, unsigned_dc;
@@ -693,16 +738,14 @@ haar_energy(DSV_HME *hme, uint8_t *a, int as, uint8_t *b, int bs, int w, int h,
 
     if (intra >= 0) {
         for (y = 0; y < h; y++) {
-            for (x = 0; x < w; x++) {
-                *d++ = (a[x] - intra);
-            }
+            diff_dc_row(d, a, intra, w);
+            d += w;
             a += as;
         }
     } else {
         for (y = 0; y < h; y++) {
-            for (x = 0; x < w; x++) {
-                *d++ = (a[x] - b[x]);
-            }
+            diff_row(d, a, b, w);
+            d += w;
             a += as;
             b += bs;
         }
@@ -743,14 +786,7 @@ haar_energy(DSV_HME *hme, uint8_t *a, int as, uint8_t *b, int bs, int w, int h,
                 offset += hoffset;
             }
             sp = temp_dst + offset;
-            for (y = 0; y < hs; y++) {
-                for (x = 0; x < ws; x++) {
-                    unsigned tmp = abs(sp[x]);
-                    sb_energy_src += tmp;
-                    sb_energy_rec += tmp * lq >> 15;
-                }
-                sp += w;
-            }
+            subband_energy(sp, w, lq, &sb_energy_src, &sb_energy_rec, hs, ws);
             report->total_energy_ac += sb_energy_src + sb_energy_rec;
             en_src += sb_energy_src;
             en_rec += sb_energy_rec;

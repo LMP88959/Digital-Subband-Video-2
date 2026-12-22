@@ -185,52 +185,49 @@ dsv_hfquant(DSV_FMETA *fm, int q, int s, int l)
                 break;                                                      \
         }
 
+/* quant functions return dividend; divisor always 2 * q.
+ * quotient is zero if |dividend| < 2 * q; most coeffs need no division */
 static int
 quantLUMA_L(int v, int q)
 {
-    if (v < 0) {
-        return -((-v) + q) / (2 * q);
-    }
-    return (v + q) / (2 * q);
+    return v < 0 ? v - q : v + q;
 }
 
 static int
 quantLUMA_INTRA(int v, int q)
 {
-    if (v < 0) {
-        return -((-v) + (q * 3 / 8)) / (2 * q);
-    }
-    return (v + (q * 3 / 8)) / (2 * q);
+    int t = q * 3 / 8;
+
+    return v < 0 ? v - t : v + t;
 }
 
 static int
 quantCHROMA(int v, int q)
 {
-    if (v < 0) {
-        return -((-v) + (q * 3 / 4)) / (2 * q);
-    }
-    return (v + (q * 3 / 4)) / (2 * q);
+    int t = q * 3 / 4;
+
+    return v < 0 ? v - t : v + t;
 }
 
 static int
 quantSUB(int v, int q, int sub, int subfac)
 {
-    if (v < 0) {
-        return -(((-v) - sub) + (q * subfac >> 8)) / (2 * q);
-    }
-    return ((v - sub) + (q * subfac >> 8)) / (2 * q);
+    int t = (q * subfac >> 8) - sub;
+
+    return v < 0 ? v - t : v + t;
 }
 
 static int
 quantSUB_P(int v, int q, int sub, int subfac)
 {
-    if (v < 0) {
-        return -((-v) - (sub + (q * subfac >> 8))) / (2 * q);
-    }
-    return (v - (sub + (q * subfac >> 8))) / (2 * q);
+    /* sign is almost random; PGO makes it a branch */
+    int t = sub + (q * subfac >> 8);
+    int s = v >> 31;
+
+    return v - ((t ^ s) - s);
 }
 
-#define quantDZ(v, q) ((v) / (2 * (q)))
+#define quantDZ(v, q) (v)
 
 #define quantSL(v, q) (isP ? \
         quantDZ(v,q) : \
@@ -316,7 +313,8 @@ hzcc_enc(DSV_BS *bs, DSV_SBC *src, int w, int h, int q, DSV_FMETA *fm)
         for (y = 0; y < sh; y++) {
             for (x = 0; x < sw; x++) {
                 v = quantSL(srcp[x], qp);
-                if (v) {
+                if (abs(v) >= 2 * qp) {
+                    v /= 2 * qp;
                     srcp[x] = dequant(v, qp, isP);
                     dsv_bs_put_ueg(bs, run);
                     dsv_bs_put_neg(bs, v);
@@ -398,7 +396,8 @@ hzcc_enc(DSV_BS *bs, DSV_SBC *src, int w, int h, int q, DSV_FMETA *fm)
                                 v = quantLUMA_INTRA(srcp[x], tmq);
                             }
                         }
-                        if (v) {
+                        if (abs(v) >= 2 * tmq) {
+                            v /= 2 * tmq;
                             srcp[x] = dequant(v, tmq, isP);
                             dsv_bs_put_ueg(bs, run);
                             PUTV(bs, v);

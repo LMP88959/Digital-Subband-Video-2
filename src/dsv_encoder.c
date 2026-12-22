@@ -1754,6 +1754,7 @@ encode_picture(DSV_ENCODER *enc, DSV_ENCDATA *d, DSV_BUF *output_buf)
     dsv_mk_buf(output_buf, upperbound);
 
     dsv_bs_init(&bs, output_buf->data);
+    dsv_bs_set_end(&bs, upperbound);
     /* B.2.3 Picture Packet */
     encode_packet_hdr(&bs, DSV_MAKE_PT(d->params.is_ref, d->params.has_ref));
 

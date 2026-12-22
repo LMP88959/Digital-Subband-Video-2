@@ -513,6 +513,7 @@ dsv_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
     *fn = ~(DSV_FNUM) 0;
 
     dsv_bs_init(&bs, buffer->data);
+    dsv_bs_set_end(&bs, buffer->len);
     pkt_type = decode_packet_hdr(&bs);
 
     if (pkt_type == -1) {
