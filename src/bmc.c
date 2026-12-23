@@ -769,6 +769,44 @@ luma_qp(uint8_t *dec, int ds,
      * every frame which generally averages out to a better approximation over
      * longer subpel motion sequences.
      */
+    /* no vertical fraction: horizontal pass only */
+    if (!dy) {
+        qp_taps(k, dx, large_mv || !(dx & 1) || (tmc & 1));
+        k0 = k[0];
+        k1 = k[1];
+        k2 = k[2];
+        k3 = k[3];
+        ref += rs;
+        for (y = 0; y < bh; y++) {
+            for (x = 0; x < bw; x++) {
+                dec[x] = clamp_u8((k0 * ref[x + 0] + k1 * ref[x + 1] +
+                                   k2 * ref[x + 2] + k3 * ref[x + 3] + BF_MULADD) >> BF_SHIFT);
+            }
+            dec += ds;
+            ref += rs;
+        }
+        return;
+    }
+
+    /* no horizontal fraction: vertical pass only */
+    if (!dx) {
+        qp_taps(k, dy, large_mv || !(dy & 1) || (tmc & 1));
+        k0 = k[0];
+        k1 = k[1];
+        k2 = k[2];
+        k3 = k[3];
+        ref++;
+        for (y = 0; y < bh; y++) {
+            for (x = 0; x < bw; x++) {
+                dec[x] = clamp_u8((k0 * ref[x + 0 * rs] + k1 * ref[x + 1 * rs] +
+                                   k2 * ref[x + 2 * rs] + k3 * ref[x + 3 * rs] + BF_MULADD) >> BF_SHIFT);
+            }
+            dec += ds;
+            ref += rs;
+        }
+        return;
+    }
+
     qp_taps(k, dx, large_mv || !(dx & 1) || (tmc & 1));
     k0 = k[0];
     k1 = k[1];
