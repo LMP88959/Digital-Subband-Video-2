@@ -28,10 +28,15 @@ extern "C" {
 #include "dsv.h"
 
 /* buffer is not accessed through any other pointer of the function */
-#ifdef __GNUC__
-#define DSV_RESTRICT __restrict__
-#else
-#define DSV_RESTRICT
+#ifndef DSV_RESTRICT
+#  if !defined(__cplusplus) && defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 199901L)
+#    define DSV_RESTRICT restrict
+#  elif defined(__GNUC__) || (defined(_MSC_VER) && (_MSC_VER >= 1400)) || \
+        defined(__INTEL_COMPILER) || defined(__TI_COMPILER_VERSION__)
+#    define DSV_RESTRICT __restrict
+#  else
+#    define DSV_RESTRICT
+#  endif
 #endif
 
 /* subsections of the encoded data */
