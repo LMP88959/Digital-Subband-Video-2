@@ -596,7 +596,9 @@ fwd(DSV_SBC *src, DSV_SBC *dst_ll, DSV_SBC *dst, int width, int height, int lvl,
 
         spA = src + y * width;
         spB = spA + width;
-        /* LL can belong over the row being read; goes to its free place in dst until then */
+        /* inter frames pass src as dst_ll, so LL would overlap the input row, which
+         * fwd_row does not allow (DSV_RESTRICT). write LL to its unused area in dst
+         * first, then copy it to dst_ll */
         fwd_row(spA, spB, dst + (y >> 1) * width, lh, hl, hh, n2x2_w >> 1, ovf_safety);
         if (dst_ll != dst) {
             memcpy(ll, dst + (y >> 1) * width, (n2x2_w >> 1) * sizeof(*ll));
