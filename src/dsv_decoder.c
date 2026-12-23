@@ -110,9 +110,17 @@ decode_meta(DSV_DECODER *d, DSV_BS *bs)
     return 1;
 }
 
+/* reads from current pos of bs, moves on its own */
+static void
+sub_rle(DSV_ZBRLE *rle, DSV_BS *bs)
+{
+    rle->bs = *bs;
+    rle->nz = 0;
+}
+
 /* B.2.3.4 Motion Data */
 static void
-decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, DSV_BUF *buf, int *stats)
+decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, int *stats)
 {
     DSV_PARAMS *params = &img->params;
     DSV_BS bs[DSV_SUB_NSUB];
@@ -135,15 +143,15 @@ decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, DSV_BUF *buf, int *stat
         len = dsv_bs_get_ueg(inbs);
         dsv_bs_align(inbs);
         if (adv_mv_coding && (i == DSV_SUB_VF_X)) {
-            dsv_bs_init_rle(mvxrle, buf->data + dsv_bs_ptr(inbs));
+            sub_rle(mvxrle, inbs);
         } else if (adv_mv_coding && (i == DSV_SUB_VF_Y)) {
-            dsv_bs_init_rle(mvyrle, buf->data + dsv_bs_ptr(inbs));
+            sub_rle(mvyrle, inbs);
         } else if (i == DSV_SUB_MODE) {
-            dsv_bs_init_rle(&rle, buf->data + dsv_bs_ptr(inbs));
+            sub_rle(&rle, inbs);
         } else if (i == DSV_SUB_EPRM) {
-            dsv_bs_init_rle(&prrle, buf->data + dsv_bs_ptr(inbs));
+            sub_rle(&prrle, inbs);
         } else {
-            dsv_bs_init(bs + i, buf->data + dsv_bs_ptr(inbs));
+            bs[i] = *inbs;
         }
 
         dsv_bs_skip(inbs, len);
@@ -243,7 +251,7 @@ decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, DSV_BUF *buf, int *stat
 
 /* B.2.3.1 Stability Blocks */
 static void
-decode_stability_blocks(DSV_IMAGE *img, DSV_BS *inbs, DSV_BUF *buf, int isP, int *stats)
+decode_stability_blocks(DSV_IMAGE *img, DSV_BS *inbs, int isP, int *stats)
 {
     DSV_PARAMS *params = &img->params;
     DSV_ZBRLE qualrle;
@@ -253,7 +261,7 @@ decode_stability_blocks(DSV_IMAGE *img, DSV_BS *inbs, DSV_BUF *buf, int isP, int
     dsv_bs_align(inbs);
     len = dsv_bs_get_ueg(inbs);
     dsv_bs_align(inbs);
-    dsv_bs_init_rle(&qualrle, buf->data + dsv_bs_ptr(inbs));
+    sub_rle(&qualrle, inbs);
     dsv_bs_skip(inbs, len);
     nblk = params->nblocks_h * params->nblocks_v;
     for (i = 0; i < nblk; i++) {
@@ -268,7 +276,7 @@ decode_stability_blocks(DSV_IMAGE *img, DSV_BS *inbs, DSV_BUF *buf, int isP, int
 
 /* B.2.3.2 Ringing Blocks & B.2.3.3 Maintain Blocks */
 static void
-decode_intra_meta(DSV_IMAGE *img, DSV_BS *inbs, DSV_BUF *buf, int *stats)
+decode_intra_meta(DSV_IMAGE *img, DSV_BS *inbs, int *stats)
 {
     DSV_PARAMS *params = &img->params;
     DSV_ZBRLE rle_r; /* ringing bits */
@@ -278,13 +286,13 @@ decode_intra_meta(DSV_IMAGE *img, DSV_BS *inbs, DSV_BUF *buf, int *stats)
     dsv_bs_align(inbs);
     len = dsv_bs_get_ueg(inbs);
     dsv_bs_align(inbs);
-    dsv_bs_init_rle(&rle_r, buf->data + dsv_bs_ptr(inbs));
+    sub_rle(&rle_r, inbs);
     dsv_bs_skip(inbs, len);
 
     dsv_bs_align(inbs);
     len = dsv_bs_get_ueg(inbs);
     dsv_bs_align(inbs);
-    dsv_bs_init_rle(&rle_m, buf->data + dsv_bs_ptr(inbs));
+    sub_rle(&rle_m, inbs);
     dsv_bs_skip(inbs, len);
 
     nblk = params->nblocks_h * params->nblocks_v;
@@ -606,12 +614,12 @@ dsv_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
     dsv_bs_align(&bs);
     /* read frame metadata (stability / skip, motion data / adaptive quant) */
     img->blockdata = dsv_alloc(p->nblocks_h * p->nblocks_v);
-    decode_stability_blocks(img, &bs, buffer, p->has_ref, stats);
+    decode_stability_blocks(img, &bs, p->has_ref, stats);
     if (p->has_ref) {
         mvs = dsv_alloc(sizeof(DSV_MV) * p->nblocks_h * p->nblocks_v);
-        decode_motion(img, mvs, &bs, buffer, stats);
+        decode_motion(img, mvs, &bs, stats);
     } else {
-        decode_intra_meta(img, &bs, buffer, stats);
+        decode_intra_meta(img, &bs, stats);
     }
 
     /* B.2.3.5 Image Data */

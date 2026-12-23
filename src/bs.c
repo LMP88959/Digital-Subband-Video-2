@@ -65,12 +65,19 @@ local_put_one(DSV_BS *bs)
     bs->pos++;
 }
 
+/* byte at current pos; all ones after the end, so every code stops there */
+static unsigned
+local_get_byte(DSV_BS *bs)
+{
+    return dsv_bs_ptr(bs) < bs->end ? bs->start[dsv_bs_ptr(bs)] : 0xff;
+}
+
 static unsigned
 local_get_bit(DSV_BS *bs)
 {
     unsigned out;
 
-    out = bs->start[dsv_bs_ptr(bs)] >> (7 - (bs->pos & 7));
+    out = local_get_byte(bs) >> (7 - (bs->pos & 7));
     bs->pos++;
 
     return out & 1;
@@ -185,7 +192,7 @@ dsv_bs_get_bits(DSV_BS *bs, unsigned n)
         rem = MIN(n, rem);
         bit = (8 - (bs->pos & 7)) - rem;
         out <<= rem;
-        out |= (bs->start[dsv_bs_ptr(bs)] & (((1 << rem) - 1) << bit)) >> bit;
+        out |= (local_get_byte(bs) & (((1 << rem) - 1) << bit)) >> bit;
         n -= rem;
         bs->pos += rem;
     }

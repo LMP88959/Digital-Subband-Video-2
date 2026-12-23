@@ -489,6 +489,18 @@ typedef struct {
     uint8_t submask;
 } DSV_MV;
 
+/* buffer is not accessed through any other pointer of the function */
+#ifndef DSV_RESTRICT
+#  if !defined(__cplusplus) && defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 199901L)
+#    define DSV_RESTRICT restrict
+#  elif defined(__GNUC__) || (defined(_MSC_VER) && (_MSC_VER >= 1400)) || \
+        defined(__INTEL_COMPILER) || defined(__TI_COMPILER_VERSION__)
+#    define DSV_RESTRICT __restrict
+#  else
+#    define DSV_RESTRICT
+#  endif
+#endif
+
 /* subsections of the encoded data */
 #define DSV_SUB_MODE 0 /* block modes */
 #define DSV_SUB_MV_X 1 /* motion vector x coordinates */
@@ -522,11 +534,13 @@ typedef struct {
 typedef struct {
     uint8_t *start;
     unsigned pos;
+    unsigned end; /* length in bytes, always set to read; whole codes are only accessed @ once within */
 } DSV_BS;
 
 /* macros for really simple operations */
 #define bs_aligned(bs) (((bs)->pos & 7) == 0)
 #define bs_ptr(bs) ((bs)->pos / 8)
+#define bs_set_end(bs, len) ((bs)->end = (len))
 #define bs_set(bs, ptr) ((bs)->pos = (ptr) * 8)
 #define bs_skip(bs, n_bytes) ((bs)->pos += (n_bytes) * 8)
 
@@ -937,6 +951,7 @@ bs_init(DSV_BS *bs, uint8_t *buffer)
 {
     bs->start = buffer;
     bs->pos = 0;
+    bs->end = 0;
 }
 
 static void
@@ -948,15 +963,56 @@ bs_align(DSV_BS *bs)
     bs->pos = ((bs->pos + (unsigned) 7) & (~(unsigned) 7)); /* byte align */
 }
 
+/* byte at current pos; all ones after the end, so every code stops there */
+static unsigned
+local_get_byte(DSV_BS *bs)
+{
+    return bs_ptr(bs) < bs->end ? bs->start[bs_ptr(bs)] : 0xff;
+}
+
 static unsigned
 bs_get_bit(DSV_BS *bs)
 {
     unsigned out;
 
-    out = bs->start[bs_ptr(bs)] >> (7 - (bs->pos & 7));
+    out = local_get_byte(bs) >> (7 - (bs->pos & 7));
     bs->pos++;
 
     return out & 1;
+}
+
+/* number of zero bits above the highest set bit, v must not be zero */
+static int
+local_lead_zeros(uint32_t v)
+{
+    int n = 31;
+
+    while (v >>= 1) {
+        n--;
+    }
+    return n;
+}
+
+/* gather every 2nd bit, others must be zero */
+static uint32_t
+local_squash(uint32_t v)
+{
+    v = (v | v >> 1) & 0x33333333u;
+    v = (v | v >> 2) & 0x0f0f0f0fu;
+    v = (v | v >> 4) & 0x00ff00ffu;
+    return (v | v >> 8) & 0x0000ffffu;
+}
+
+#define BS_CODE_BITS 25 /* always fit in 32 bits, whatever the bit position */
+#define BS_CAN_PEEK(bs) (bs_ptr(bs) + 4 <= (bs)->end)
+
+/* next bits, first one is the highest */
+static uint32_t
+local_peek(DSV_BS *bs)
+{
+    uint8_t *p = bs->start + bs_ptr(bs);
+
+    return ((uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3]) << (bs->pos & 7);
 }
 
 static unsigned
@@ -969,7 +1025,7 @@ bs_get_bits(DSV_BS *bs, unsigned n)
         rem = MIN(n, rem);
         bit = (8 - (bs->pos & 7)) - rem;
         out <<= rem;
-        out |= (bs->start[bs_ptr(bs)] & (((1 << rem) - 1) << bit)) >> bit;
+        out |= (local_get_byte(bs) & (((1 << rem) - 1) << bit)) >> bit;
         n -= rem;
         bs->pos += rem;
     }
@@ -982,6 +1038,20 @@ bs_get_ueg(DSV_BS *bs)
 {
     unsigned v = 1;
 
+    if (BS_CAN_PEEK(bs)) {
+        uint32_t w = local_peek(bs);
+
+        if (w >> 31) {
+            bs->pos++;
+            return 0;
+        }
+        if (w & 0xaaaaaaaau) {
+            int n = local_lead_zeros(w & 0xaaaaaaaau); /* bits before the stop bit */
+
+            bs->pos += n + 1;
+            return ((1u << (n >> 1)) | local_squash((w >> 1) >> (31 - n))) - 1;
+        }
+    }
     while (!bs_get_bit(bs)) {
         v = (v << 1) | bs_get_bit(bs);
     }
@@ -1005,24 +1075,17 @@ bs_get_seg(DSV_BS *bs)
 static int
 bs_get_neg(DSV_BS *bs)
 {
-    int v;
+    int v, s;
 
     v = bs_get_ueg(bs) + 1;
-    if (v && bs_get_bit(bs)) {
-        return -v;
-    }
-    return v;
+    s = -(int) bs_get_bit(bs);
+    return (v ^ s) - s;
 }
 
 static unsigned
 local_update_rice_k(unsigned avg)
 {
-    unsigned k = 0;
-    avg >>= 3;
-    while (avg >>= 1) {
-        k++;
-    }
-    return k;
+    return 31 - local_lead_zeros((avg >> 3) | 1);
 }
 
 static unsigned
@@ -1036,11 +1099,23 @@ static unsigned
 bs_get_rice(DSV_BS *bs, unsigned *rk, unsigned *avg)
 {
     int k = (*rk);
-    unsigned q = 0, v;
-    while (!bs_get_bit(bs)) {
-        q++;
+    unsigned q = BS_CODE_BITS, v;
+    uint32_t w = 0;
+
+    if (BS_CAN_PEEK(bs)) {
+        w = local_peek(bs);
+        q = local_lead_zeros(w);
     }
-    v = (q << k) | bs_get_bits(bs, k);
+    if (q + k < BS_CODE_BITS) {
+        v = (q << k) | (((w << q) << 1) >> 1) >> (31 - k);
+        bs->pos += q + 1 + k;
+    } else {
+        q = 0;
+        while (!bs_get_bit(bs)) {
+            q++;
+        }
+        v = (q << k) | bs_get_bits(bs, k);
+    }
 
     *avg = local_update_rice_state(*avg, v);
     *rk = local_update_rice_k(*avg);
@@ -1058,14 +1133,6 @@ static int
 bs_get_nrice(DSV_BS *bs, unsigned *rk, unsigned *avg)
 {
     return u2s(bs_get_rice(bs, rk, avg) + 1);
-}
-
-/* B. Encoding Format: Zero Bit Run-Length Encoding (ZBRLE) */
-static void
-bs_init_rle(DSV_ZBRLE *rle, uint8_t *buf)
-{
-    memset(rle, 0, sizeof(*rle));
-    bs_init(&rle->bs, buf);
 }
 
 /* B. Encoding Format: Zero Bit Run-Length Encoding (ZBRLE) */
@@ -1626,9 +1693,55 @@ inv_L2a_2d(DSV_SBC *tmp, DSV_SBC *in, int sW, int sH, int lvl, DSV_FMETA *fm)
 static int
 is_monotonic(int da, int dc, int hqp)
 {
-    return da != 0 && dc != 0 && /* ensure gradient exists (not partially or totally flat) */
-           (DSV_SIGNOF(da) == DSV_SIGNOF(dc)) && /* ensure gradient is monotonous */
-           abs(da) < hqp && abs(dc) < hqp; /* ensure start and end values in gradient are not wildly different (for better edge preservation) */
+    int lo = MIN(da, dc);
+    int hi = MAX(da, dc);
+
+    /* both rising or both falling; ensures gradient is monotonous and exists (not partially or totally flat)
+     * hqp ensures start & end values in gradient are not wildly different (better edge preservation)
+     * no short circuit; all unpredictable */
+    return ((lo > 0) & (hi < hqp)) | ((hi < 0) & (lo > -hqp));
+}
+
+/* n 2x2 blocks of a row; hqp 0 = no smoothing in that direction */
+static void
+inv_row(DSV_SBC *DSV_RESTRICT dpA, DSV_SBC *DSV_RESTRICT dpB, DSV_SBC *ll, DSV_SBC *lh, DSV_SBC *hl, DSV_SBC *hh,
+        int n, int width, int hqpLH, int hqpHL, int ovf_safety)
+{
+    int x;
+
+    for (x = 0; x < n; x++) {
+        int nudge, lp, ln;
+        int s0, s1, d0, d1;
+        int LL = ll[x] * (1 << ovf_safety);
+        int LH = lh[x];
+        int HL = hl[x];
+        int HH = hh[x];
+
+        if (hqpLH) {
+            lp = ll[x - 1] * (1 << ovf_safety); /* prev */
+            ln = ll[x + 1] * (1 << ovf_safety); /* next */
+            nudge = ((lp - ln) / 8) - LH;
+            /* nudge LH to smooth it */
+            LH += CLAMP(nudge, -hqpLH, hqpLH) & -is_monotonic(LL - lp, ln - LL, 8 * hqpLH);
+        }
+        if (hqpHL) { /* do the same as above but in the Y direction */
+            lp = ll[x - width] * (1 << ovf_safety);
+            ln = ll[x + width] * (1 << ovf_safety);
+            nudge = ((lp - ln) / 8) - HL;
+            /* nudge HL to smooth it */
+            HL += CLAMP(nudge, -hqpHL, hqpHL) & -is_monotonic(LL - lp, ln - LL, 8 * hqpHL);
+        }
+
+        s0 = LL + HL;
+        s1 = LL - HL;
+        d0 = LH + HH;
+        d1 = LH - HH;
+
+        dpA[2 * x + 0] = (s0 + d0) / 4;
+        dpA[2 * x + 1] = (s0 - d0) / 4;
+        dpB[2 * x + 0] = (s1 + d1) / 4;
+        dpB[2 * x + 1] = (s1 - d1) / 4;
+    }
 }
 
 /* C.3.1.2 Haar Filtered Inverse Transform */
@@ -1636,14 +1749,11 @@ static void
 inv(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl, int hqpLH, int hqpHL, int ovf_safety)
 {
     int x, y, woff, hoff, ws, hs, oddw, oddh;
-    int LL, LH, HL, HH;
-    int mhqpLH, mhqpHL;
+    int LL, LH, HL;
     int n2x2_w, n2x2_h;
     DSV_SBC *ll, *lh, *hl, *hh;
     DSV_SBC *spLL, *spLH, *spHL, *spHH;
 
-    mhqpLH = 8 * hqpLH;
-    mhqpHL = 8 * hqpHL;
     woff = DSV_ROUND_SHIFT(width, lvl);
     hoff = DSV_ROUND_SHIFT(height, lvl);
 
@@ -1669,50 +1779,14 @@ inv(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl, int hqpLH, int h
 
         dpA = dst + y * width;
         dpB = dpA + width;
-        for (x = 0; x < n2x2_w; x += 2) {
-            int nudge, lp, ln;
-            int s0, s1, d0, d1;
-            int inX = hqpLH && (x > 0 && x < (n2x2_w - 1));
-
-            LL = ll[0] * (1 << ovf_safety);
-            LH = lh[0];
-            HL = hl[0];
-            HH = hh[0];
-
-            if (inX) {
-                lp = ll[-1] * (1 << ovf_safety); /* prev */
-                ln = ll[ 1] * (1 << ovf_safety); /* next */
-                if (is_monotonic(LL - lp, ln - LL, mhqpLH)) {
-                    nudge = ((lp - ln) / 8) - LH;
-                    LH += CLAMP(nudge, -hqpLH, hqpLH); /* nudge LH to smooth it */
-                }
-            }
-            if (inY) { /* do the same as above but in the Y direction */
-                lp = ll[-width] * (1 << ovf_safety);
-                ln = ll[ width] * (1 << ovf_safety);
-                if (is_monotonic(LL - lp, ln - LL, mhqpHL)) {
-                    nudge = ((lp - ln) / 8) - HL;
-                    HL += CLAMP(nudge, -hqpHL, hqpHL); /* nudge HL to smooth it */
-                }
-            }
-
-            s0 = LL + HL;
-            s1 = LL - HL;
-            d0 = LH + HH;
-            d1 = LH - HH;
-
-            dpA[0] = (s0 + d0) / 4;
-            dpA[1] = (s0 - d0) / 4;
-            dpB[0] = (s1 + d1) / 4;
-            dpB[1] = (s1 - d1) / 4;
-
-            ll++;
-            lh++;
-            hl++;
-            hh++;
-
-            dpA += 2;
-            dpB += 2;
+        /* 1st column has no prev one; apart, so rest has no condition */
+        if (n2x2_w > 0) {
+            inv_row(dpA, dpB, ll, lh, hl, hh, 1, width, 0, inY ? hqpHL : 0, ovf_safety);
+            inv_row(dpA + 2, dpB + 2, ll + 1, lh + 1, hl + 1, hh + 1, n2x2_w / 2 - 1, width, hqpLH, inY ? hqpHL : 0, ovf_safety);
+            ll += n2x2_w / 2;
+            hl += n2x2_w / 2;
+            dpA += n2x2_w;
+            dpB += n2x2_w;
         }
         if (oddw) {
             LL = ll[0] * (1 << ovf_safety);
@@ -2009,7 +2083,7 @@ cpyblk(uint8_t *dec, uint8_t *ref, int dw, int rw, int w, int h)
 #define FILTER_EDGE(ptr, stride, tE, tF, r)                                \
     do {                                                                   \
         int i2, i1, i0, e0, e1, e2, avg;                                   \
-        int d0e, d0i, d1e, d1i, d2e, d2i;                                  \
+        int d0e, d0i, d1e, d1i, d2e, d2i, m, n1, n0, ni;                   \
         uint8_t *curp = ptr;                                               \
                                                                            \
         e2 = curp[-3 * (stride)];                                          \
@@ -2027,16 +2101,19 @@ cpyblk(uint8_t *dec, uint8_t *ref, int dw, int rw, int w, int h)
         d1i = i1 - avg;                                                    \
         d2e = e2 - avg;                                                    \
         d2i = i2 - avg;                                                    \
-        if (d0e < (tE) && -d0e < (tE) &&                                   \
-            d0i < (tE) && -d0i < (tE) &&                                   \
-            d1e < (tF) && -d1e < (tF) &&                                   \
-            d1i < (tF) && -d1i < (tF) &&                                   \
-            d2e < (tF) && -d2e < (tF) &&                                   \
-            d2i < (tF) && -d2i < (tF)) {                                   \
-            curp[-2 * (stride)] = (4 * e1 + 2 * e2 + i0 + e0 + r) >> 3;    \
-            curp[-1 * (stride)] = (2 * (i0 + e0 + e1) + i1 + e2 + r) >> 3; \
-            curp[ 0 * (stride)] = (2 * (i1 + i2 + e1) + e0 + i0 + r) >> 3; \
-        }                                                                  \
+        /* no branch; can't predict */                                     \
+        m = -((d0e < (tE)) & (-d0e < (tE)) &                               \
+              (d0i < (tE)) & (-d0i < (tE)) &                               \
+              (d1e < (tF)) & (-d1e < (tF)) &                               \
+              (d1i < (tF)) & (-d1i < (tF)) &                               \
+              (d2e < (tF)) & (-d2e < (tF)) &                               \
+              (d2i < (tF)) & (-d2i < (tF)));                               \
+        n1 = (4 * e1 + 2 * e2 + i0 + e0 + r) >> 3;                         \
+        n0 = (2 * (i0 + e0 + e1) + i1 + e2 + r) >> 3;                      \
+        ni = (2 * (i1 + i2 + e1) + e0 + i0 + r) >> 3;                      \
+        curp[-2 * (stride)] = e1 + ((n1 - e1) & m);                        \
+        curp[-1 * (stride)] = e0 + ((n0 - e0) & m);                        \
+        curp[ 0 * (stride)] = i0 + ((ni - i0) & m);                        \
     } while (0)
 
 
@@ -2649,103 +2726,135 @@ chroma_filter(DSV_MV *vecs, int q, DSV_PARAMS *p, DSV_PLANE *dp)
 #define DSV_MAX_OBMC_SIZE (DSV_MAX_BLOCK_SIZE + 2 * DSV_OBMC_OVERLAP(DSV_MAX_BLOCK_SIZE))
 #define OBMC_WEIGHT_MAX 8
 
+#define BF_SHIFT  (DSV_HP_SHF + 1)
+#define BF_MULADD (1 << DSV_HP_SHF)
+
+/* filter & linear blend as one 4 tap filter; constant for whole block */
 static void
-luma_qp(uint8_t *dec, int ds,
-        uint8_t *ref, int rs,
+qp_taps(int *k, int frac, int smooth)
+{
+    int in = smooth ? 19 : 20;
+    int out = smooth ? -3 : -4;
+    int fmul = (frac & 1) ? 1 : frac;
+
+    k[0] = out * fmul;
+    k[1] = in * fmul;
+    k[2] = in * fmul;
+    k[3] = out * fmul;
+    if (!(frac & 2)) {
+        k[1] += BF_MULADD * (2 - frac);
+    } else {
+        k[2] += BF_MULADD * (frac - 2);
+    }
+}
+
+static void
+luma_qp_n(uint8_t *DSV_RESTRICT dec, int ds,
+        uint8_t *DSV_RESTRICT ref, int rs,
         int bw, int bh,
         int dx, int dy, int tmc)
 {
     int16_t tbuf[(DSV_MAX_OBMC_SIZE + 3) * DSV_MAX_OBMC_SIZE];
     int16_t *tmp;
-    int x, y, a, b, c, d, f, large_mv, dqtx, dqty;
-#define BF_SHIFT  (DSV_HP_SHF + 1)
-#define BF_MULADD (1 << DSV_HP_SHF)
+    int x, y, large_mv, k[4], k0, k1, k2, k3;
     tmp = tbuf;
 
     large_mv = abs(dx) >= 8 || abs(dy) >= 8;
     dx &= 3;
     dy &= 3;
-    /* large motion OR half-pel OR (temporal MC flag % 2) gets the smoother filter */
-    dqtx = large_mv || !(dx & 1) || (tmc & 1);
-    dqty = large_mv || !(dy & 1) || (tmc & 1);
 
     /* subpixel filtering is done with two different filters for each direction:
      * A - less sharp
      * B - more sharp
      *
+     * large motion OR half-pel OR (temporal MC flag % 2) gets the smoother filter
+     *
      * temporal MC allows alternating between sightly sharper and softer filters
      * every frame which generally averages out to a better approximation over
      * longer subpel motion sequences.
      */
+    /* no fraction in one direction: only other one needs a pass */
+    if (!dx || !dy) {
+        int step = dy ? rs : 1;
+
+        ref += dy ? 1 : rs;
+        qp_taps(k, dx | dy, large_mv || !((dx | dy) & 1) || (tmc & 1));
+        k0 = k[0];
+        k1 = k[1];
+        k2 = k[2];
+        k3 = k[3];
+        for (y = 0; y < bh; y++) {
+            for (x = 0; x < bw; x++) {
+                dec[x] = clamp_u8((k0 * ref[x + 0 * step] + k1 * ref[x + 1 * step] +
+                                   k2 * ref[x + 2 * step] + k3 * ref[x + 3 * step] + BF_MULADD) >> BF_SHIFT);
+            }
+            dec += ds;
+            ref += rs;
+        }
+        return;
+    }
+
+    qp_taps(k, dx, large_mv || !(dx & 1) || (tmc & 1));
+    k0 = k[0];
+    k1 = k[1];
+    k2 = k[2];
+    k3 = k[3];
     for (y = 0; y < bh + 3; y++) {
         for (x = 0; x < bw; x++) {
-            a = ref[x + 0];
-            b = ref[x + 1];
-            c = ref[x + 2];
-            d = ref[x + 3];
-            if (dqtx) {
-                f = DSV_HPF_A(a, b, c, d);
-            } else {
-                f = DSV_HPF_B(a, b, c, d);
-            }
-            /* linear blend */
-            switch (dx) {
-                case 0:
-                    tmp[x] = (BF_MULADD * 2 * b + BF_MULADD) >> BF_SHIFT;
-                    break;
-                case 1:
-                    tmp[x] = (f + BF_MULADD * b + BF_MULADD) >> BF_SHIFT;
-                    break;
-                case 2:
-                    tmp[x] = (f * 2 + BF_MULADD) >> BF_SHIFT;
-                    break;
-                case 3:
-                    tmp[x] = (f + BF_MULADD * c + BF_MULADD) >> BF_SHIFT;
-                    break;
-            }
+            tmp[x] = (k0 * ref[x + 0] + k1 * ref[x + 1] +
+                      k2 * ref[x + 2] + k3 * ref[x + 3] + BF_MULADD) >> BF_SHIFT;
         }
         tmp += DSV_MAX_OBMC_SIZE;
         ref += rs;
     }
     tmp -= (bh + 3) * DSV_MAX_OBMC_SIZE;
 
+    qp_taps(k, dy, large_mv || !(dy & 1) || (tmc & 1));
+    k0 = k[0];
+    k1 = k[1];
+    k2 = k[2];
+    k3 = k[3];
     for (y = 0; y < bh; y++) {
         for (x = 0; x < bw; x++) {
-            a = tmp[x + 0 * DSV_MAX_OBMC_SIZE];
-            b = tmp[x + 1 * DSV_MAX_OBMC_SIZE];
-            c = tmp[x + 2 * DSV_MAX_OBMC_SIZE];
-            d = tmp[x + 3 * DSV_MAX_OBMC_SIZE];
-            if (dqty) {
-                f = DSV_HPF_A(a, b, c, d);
-            } else {
-                f = DSV_HPF_B(a, b, c, d);
-            }
-            /* linear blend */
-            switch (dy) {
-                case 0:
-                    dec[x] = clamp_u8((BF_MULADD * 2 * b + BF_MULADD) >> BF_SHIFT);
-                    break;
-                case 1:
-                    dec[x] = clamp_u8((f + BF_MULADD * b + BF_MULADD) >> BF_SHIFT);
-                    break;
-                case 2:
-                    dec[x] = clamp_u8((f * 2 + BF_MULADD) >> BF_SHIFT);
-                    break;
-                case 3:
-                    dec[x] = clamp_u8((f + BF_MULADD * c + BF_MULADD) >> BF_SHIFT);
-                    break;
-            }
+            dec[x] = clamp_u8((k0 * tmp[x + 0 * DSV_MAX_OBMC_SIZE] +
+                               k1 * tmp[x + 1 * DSV_MAX_OBMC_SIZE] +
+                               k2 * tmp[x + 2 * DSV_MAX_OBMC_SIZE] +
+                               k3 * tmp[x + 3 * DSV_MAX_OBMC_SIZE] + BF_MULADD) >> BF_SHIFT);
         }
         dec += ds;
         tmp += DSV_MAX_OBMC_SIZE;
     }
 }
 
+static void
+luma_qp(uint8_t *dec, int ds,
+        uint8_t *ref, int rs,
+        int bw, int bh,
+        int dx, int dy, int tmc)
+{
+    /* const widths to vectorize whole rows;
+     * blocks are 16/32 wide; 24/48 with overlap */
+    switch (bw) {
+        case 16:
+            luma_qp_n(dec, ds, ref, rs, 16, bh, dx, dy, tmc);
+            break;
+        case 24:
+            luma_qp_n(dec, ds, ref, rs, 24, bh, dx, dy, tmc);
+            break;
+        case 32:
+            luma_qp_n(dec, ds, ref, rs, 32, bh, dx, dy, tmc);
+            break;
+        default:
+            luma_qp_n(dec, ds, ref, rs, 48, bh, dx, dy, tmc);
+            break;
+    }
+}
+
 /* D.1 Chroma Sub-Pixel Filter */
 static void
-bilinear_sp(
-        uint8_t *dec, int ds,
-        uint8_t *ref, int rs,
+bilinear_sp_n(
+        uint8_t *DSV_RESTRICT dec, int ds,
+        uint8_t *DSV_RESTRICT ref, int rs,
         int w, int h, int dx, int dy, int sh, int sv, int tmc)
 {
     int hf, vf, hbits, vbits;
@@ -2781,6 +2890,32 @@ bilinear_sp(
         }
     } else {
         cpyblk(dec, ref, ds, rs, w, h);
+    }
+}
+
+static void
+bilinear_sp(
+        uint8_t *dec, int ds,
+        uint8_t *ref, int rs,
+        int w, int h, int dx, int dy, int sh, int sv, int tmc)
+{
+    /* const widths to vectorize whole rows */
+    switch (w) {
+        case 8:
+            bilinear_sp_n(dec, ds, ref, rs, 8, h, dx, dy, sh, sv, tmc);
+            break;
+        case 12:
+            bilinear_sp_n(dec, ds, ref, rs, 12, h, dx, dy, sh, sv, tmc);
+            break;
+        case 16:
+            bilinear_sp_n(dec, ds, ref, rs, 16, h, dx, dy, sh, sv, tmc);
+            break;
+        case 24:
+            bilinear_sp_n(dec, ds, ref, rs, 24, h, dx, dy, sh, sv, tmc);
+            break;
+        default:
+            bilinear_sp_n(dec, ds, ref, rs, w, h, dx, dy, sh, sv, tmc);
+            break;
     }
 }
 
@@ -2981,24 +3116,15 @@ obmc_blend(int cur, int neigh, unsigned blend_reduce_fac, int shift)
 
     dif = neigh - cur;
     err = abs(dif) >> blend_reduce_fac;
-    return cur + (dif * MIN(err, (1 << shift))) / (1 << shift);
+    err = (abs(dif) * MIN(err, (1 << shift))) >> shift;
+    return dif < 0 ? cur - err : cur + err;
 }
 
 static void
-obmc_acc_edge_blend(uint16_t *acc, int acc_w,
-                    uint8_t *pred, uint8_t *neigh, int blend_shift, int blend_reduce_fac,
-                    int x0, int y0, int beg, int len, int top, int bot,
-                    int neigh_i, int neigh_j, int bw, int bh, int ox, int oy, int w_w,
-                    uint8_t *wx, uint8_t *wy)
+obmc_acc_edge_blend_n(uint16_t *DSV_RESTRICT dst, uint8_t *src, uint8_t *xweight, uint8_t *yweight, uint8_t *neigh,
+        int acc_w, int w_w, int ylen, int len, int blend_shift, int blend_reduce_fac)
 {
     int i, j;
-    int ylen = bot - top;
-    uint16_t *dst = acc + (x0 + beg) + (y0 + top) * acc_w;
-    uint8_t *src = pred + beg + top * w_w;
-    uint8_t *xweight = wx + beg;
-    uint8_t *yweight = wy + top;
-
-    neigh += ((x0 - neigh_i * bw + ox + beg) + (y0 - neigh_j * bh + oy) * w_w) + top * w_w;
 
     for (j = 0; j < ylen; j++) {
         for (i = 0; i < len; i++) {
@@ -3012,19 +3138,48 @@ obmc_acc_edge_blend(uint16_t *acc, int acc_w,
 }
 
 static void
-obmc_acc_center_blend(uint16_t *acc, int acc_w,
-                      uint8_t *pred, uint8_t *neigh,
-                      uint8_t *weights, int blend_shift, int blend_reduce_fac,
-                      int x0, int y0, int beg, int len, int top, int bot,
-                      int neigh_i, int neigh_j, int bw, int bh, int ox, int oy, int w_w)
+obmc_acc_edge_blend(uint16_t *acc, int acc_w,
+                    uint8_t *pred, uint8_t *neigh, int blend_shift, int blend_reduce_fac,
+                    int x0, int y0, int beg, int len, int top, int bot,
+                    int neigh_i, int neigh_j, int bw, int bh, int ox, int oy, int w_w,
+                    uint8_t *wx, uint8_t *wy)
 {
-    int i, j;
     int ylen = bot - top;
     uint16_t *dst = acc + (x0 + beg) + (y0 + top) * acc_w;
     uint8_t *src = pred + beg + top * w_w;
-    uint8_t *weight = weights + beg + top * w_w;
+    uint8_t *xweight = wx + beg;
+    uint8_t *yweight = wy + top;
 
     neigh += ((x0 - neigh_i * bw + ox + beg) + (y0 - neigh_j * bh + oy) * w_w) + top * w_w;
+
+    /* only these lengths exist besides clipped ones */
+    switch (len) {
+        case 2:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, 2, blend_shift, blend_reduce_fac);
+            break;
+        case 4:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, 4, blend_shift, blend_reduce_fac);
+            break;
+        case 8:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, 8, blend_shift, blend_reduce_fac);
+            break;
+        case 16:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, 16, blend_shift, blend_reduce_fac);
+            break;
+        case 32:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, 32, blend_shift, blend_reduce_fac);
+            break;
+        default:
+            obmc_acc_edge_blend_n(dst, src, xweight, yweight, neigh, acc_w, w_w, ylen, len, blend_shift, blend_reduce_fac);
+            break;
+    }
+}
+
+static void
+obmc_acc_center_blend_n(uint16_t *DSV_RESTRICT dst, uint8_t *src, uint8_t *weight, uint8_t *neigh,
+        int acc_w, int w_w, int ylen, int len, int blend_shift, int blend_reduce_fac)
+{
+    int i, j;
 
     for (j = 0; j < ylen; j++) {
         for (i = 0; i < len; i++) {
@@ -3038,15 +3193,47 @@ obmc_acc_center_blend(uint16_t *acc, int acc_w,
 }
 
 static void
-obmc_acc_edge(uint16_t *acc, int acc_w, uint8_t *pred,
-              int x0, int y0, int beg, int len, int top, int bot, int w_w, uint8_t *wx, uint8_t *wy)
+obmc_acc_center_blend(uint16_t *acc, int acc_w,
+                      uint8_t *pred, uint8_t *neigh,
+                      uint8_t *weights, int blend_shift, int blend_reduce_fac,
+                      int x0, int y0, int beg, int len, int top, int bot,
+                      int neigh_i, int neigh_j, int bw, int bh, int ox, int oy, int w_w)
 {
-    int i, j;
     int ylen = bot - top;
     uint16_t *dst = acc + (x0 + beg) + (y0 + top) * acc_w;
     uint8_t *src = pred + beg + top * w_w;
-    uint8_t *xweight = wx + beg;
-    uint8_t *yweight = wy + top;
+    uint8_t *weight = weights + beg + top * w_w;
+
+    neigh += ((x0 - neigh_i * bw + ox + beg) + (y0 - neigh_j * bh + oy) * w_w) + top * w_w;
+
+    /* only these lengths exist besides clipped ones */
+    switch (len) {
+        case 2:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, 2, blend_shift, blend_reduce_fac);
+            break;
+        case 4:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, 4, blend_shift, blend_reduce_fac);
+            break;
+        case 8:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, 8, blend_shift, blend_reduce_fac);
+            break;
+        case 16:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, 16, blend_shift, blend_reduce_fac);
+            break;
+        case 32:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, 32, blend_shift, blend_reduce_fac);
+            break;
+        default:
+            obmc_acc_center_blend_n(dst, src, weight, neigh, acc_w, w_w, ylen, len, blend_shift, blend_reduce_fac);
+            break;
+    }
+}
+
+static void
+obmc_acc_edge_n(uint16_t *DSV_RESTRICT dst, uint8_t *src, uint8_t *xweight, uint8_t *yweight,
+        int acc_w, int w_w, int ylen, int len)
+{
+    int i, j;
 
     for (j = 0; j < ylen; j++) {
         for (i = 0; i < len; i++) {
@@ -3059,14 +3246,43 @@ obmc_acc_edge(uint16_t *acc, int acc_w, uint8_t *pred,
 }
 
 static void
-obmc_acc_center(uint16_t *acc, int acc_w, uint8_t *pred, uint8_t *weights,
-                int x0, int y0, int beg, int len, int top, int bot, int w_w)
+obmc_acc_edge(uint16_t *acc, int acc_w, uint8_t *pred,
+              int x0, int y0, int beg, int len, int top, int bot, int w_w, uint8_t *wx, uint8_t *wy)
 {
-    int i, j;
     int ylen = bot - top;
     uint16_t *dst = acc + (x0 + beg) + (y0 + top) * acc_w;
     uint8_t *src = pred + beg + top * w_w;
-    uint8_t *weight = weights + beg + top * w_w;
+    uint8_t *xweight = wx + beg;
+    uint8_t *yweight = wy + top;
+
+    /* only these lengths exist besides clipped ones */
+    switch (len) {
+        case 2:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, 2);
+            break;
+        case 4:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, 4);
+            break;
+        case 8:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, 8);
+            break;
+        case 16:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, 16);
+            break;
+        case 32:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, 32);
+            break;
+        default:
+            obmc_acc_edge_n(dst, src, xweight, yweight, acc_w, w_w, ylen, len);
+            break;
+    }
+}
+
+static void
+obmc_acc_center_n(uint16_t *DSV_RESTRICT dst, uint8_t *src, uint8_t *weight,
+        int acc_w, int w_w, int ylen, int len)
+{
+    int i, j;
 
     for (j = 0; j < ylen; j++) {
         for (i = 0; i < len; i++) {
@@ -3075,6 +3291,38 @@ obmc_acc_center(uint16_t *acc, int acc_w, uint8_t *pred, uint8_t *weights,
         weight += w_w;
         src += w_w;
         dst += acc_w;
+    }
+}
+
+static void
+obmc_acc_center(uint16_t *acc, int acc_w, uint8_t *pred, uint8_t *weights,
+                int x0, int y0, int beg, int len, int top, int bot, int w_w)
+{
+    int ylen = bot - top;
+    uint16_t *dst = acc + (x0 + beg) + (y0 + top) * acc_w;
+    uint8_t *src = pred + beg + top * w_w;
+    uint8_t *weight = weights + beg + top * w_w;
+
+    /* only these lengths exist besides clipped ones */
+    switch (len) {
+        case 2:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, 2);
+            break;
+        case 4:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, 4);
+            break;
+        case 8:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, 8);
+            break;
+        case 16:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, 16);
+            break;
+        case 32:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, 32);
+            break;
+        default:
+            obmc_acc_center_n(dst, src, weight, acc_w, w_w, ylen, len);
+            break;
     }
 }
 
@@ -3278,6 +3526,43 @@ predict(DSV_MV *vecs, DSV_PARAMS *p, int c, int q, DSV_FRAME *ref, DSV_PLANE *dp
     d29_free(preds);
 }
 
+/* source = (pred + residual); always in-place, 'out' holds either of them */
+static unsigned
+reconstruct_block_n(uint8_t *DSV_RESTRICT out, int os, uint8_t *DSV_RESTRICT in, int is, int w, int h, int scale, int out_is_res)
+{
+    unsigned lerr = 0;
+    int x, y;
+
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            int pred = out_is_res ? in[x] : out[x];
+            int true_resid = scale * ((out_is_res ? out[x] : in[x]) - 128);
+
+            lerr += abs(true_resid);
+            out[x] = clamp_u8(pred + true_resid);
+        }
+        out += os;
+        in += is;
+    }
+    return lerr;
+}
+
+static unsigned
+reconstruct_block(uint8_t *out, int os, uint8_t *in, int is, int w, int h, int scale, int out_is_res)
+{
+    /* const widths to vectorize whole rows */
+    switch (w) {
+        case 8:
+            return reconstruct_block_n(out, os, in, is, 8, h, scale, out_is_res);
+        case 16:
+            return reconstruct_block_n(out, os, in, is, 16, h, scale, out_is_res);
+        case 32:
+            return reconstruct_block_n(out, os, in, is, 32, h, scale, out_is_res);
+        default:
+            return reconstruct_block_n(out, os, in, is, w, h, scale, out_is_res);
+    }
+}
+
 static void
 reconstruct(DSV_MV *vecs, DSV_PARAMS *p, int c, DSV_PLANE *resp, DSV_PLANE *predp, DSV_PLANE *outp)
 {
@@ -3318,34 +3603,15 @@ reconstruct(DSV_MV *vecs, DSV_PARAMS *p, int c, DSV_PLANE *resp, DSV_PLANE *pred
                 }
             } else {
                 /* D.4 Reconstruction */
-                if (!DSV_MV_IS_EPRM(mv) || (!DSV_MV_IS_INTRA(mv) && DSV_MV_IS_SKIP(mv))) {
-                    unsigned lerr = 0;
-                    for (n = 0; n < bh; n++) {
-                        for (m = 0; m < bw; m++) {
-                            int true_resid = res[m] - 128;
-                            lerr += abs(true_resid);
-                            /* source = (prediction + residual) */
-                            out[m] = clamp_u8(pred[m] + true_resid);
-                        }
-                        pred += predp->stride;
-                        res += resp->stride;
-                        out += outp->stride;
-                    }
-                    mv->err[c] = lerr >> areashift;
+                int scale = (!DSV_MV_IS_EPRM(mv) || (!DSV_MV_IS_INTRA(mv) && DSV_MV_IS_SKIP(mv))) ? 1 : 2;
+                unsigned lerr;
+
+                if (out == pred) {
+                    lerr = reconstruct_block(out, outp->stride, res, resp->stride, bw, bh, scale, 0);
                 } else {
-                    unsigned lerr = 0;
-                    for (n = 0; n < bh; n++) {
-                        for (m = 0; m < bw; m++) {
-                            int true_resid = 2 * (res[m] - 128);
-                            lerr += abs(true_resid);
-                            out[m] = clamp_u8(pred[m] + true_resid);
-                        }
-                        pred += predp->stride;
-                        res += resp->stride;
-                        out += outp->stride;
-                    }
-                    mv->err[c] = lerr >> areashift;
+                    lerr = reconstruct_block(out, outp->stride, pred, predp->stride, bw, bh, scale, 1);
                 }
+                mv->err[c] = lerr >> areashift;
             }
         }
     }
@@ -3766,9 +4032,17 @@ decode_meta(DSV_DECODER *d, DSV_BS *bs)
     return 1;
 }
 
+/* reads from current pos of bs, moves on its own */
+static void
+sub_rle(DSV_ZBRLE *rle, DSV_BS *bs)
+{
+    rle->bs = *bs;
+    rle->nz = 0;
+}
+
 /* B.2.3.4 Motion Data */
 static void
-decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, DSV_BUF *buf, int *stats)
+decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, int *stats)
 {
     DSV_PARAMS *params = &img->params;
     DSV_BS bs[DSV_SUB_NSUB];
@@ -3791,15 +4065,15 @@ decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, DSV_BUF *buf, int *stat
         len = bs_get_ueg(inbs);
         bs_align(inbs);
         if (adv_mv_coding && (i == DSV_SUB_VF_X)) {
-            bs_init_rle(mvxrle, buf->data + bs_ptr(inbs));
+            sub_rle(mvxrle, inbs);
         } else if (adv_mv_coding && (i == DSV_SUB_VF_Y)) {
-            bs_init_rle(mvyrle, buf->data + bs_ptr(inbs));
+            sub_rle(mvyrle, inbs);
         } else if (i == DSV_SUB_MODE) {
-            bs_init_rle(&rle, buf->data + bs_ptr(inbs));
+            sub_rle(&rle, inbs);
         } else if (i == DSV_SUB_EPRM) {
-            bs_init_rle(&prrle, buf->data + bs_ptr(inbs));
+            sub_rle(&prrle, inbs);
         } else {
-            bs_init(bs + i, buf->data + bs_ptr(inbs));
+            bs[i] = *inbs;
         }
 
         bs_skip(inbs, len);
@@ -3899,7 +4173,7 @@ decode_motion(DSV_IMAGE *img, DSV_MV *mvs, DSV_BS *inbs, DSV_BUF *buf, int *stat
 
 /* B.2.3.1 Stability Blocks */
 static void
-decode_stability_blocks(DSV_IMAGE *img, DSV_BS *inbs, DSV_BUF *buf, int isP, int *stats)
+decode_stability_blocks(DSV_IMAGE *img, DSV_BS *inbs, int isP, int *stats)
 {
     DSV_PARAMS *params = &img->params;
     DSV_ZBRLE qualrle;
@@ -3909,7 +4183,7 @@ decode_stability_blocks(DSV_IMAGE *img, DSV_BS *inbs, DSV_BUF *buf, int isP, int
     bs_align(inbs);
     len = bs_get_ueg(inbs);
     bs_align(inbs);
-    bs_init_rle(&qualrle, buf->data + bs_ptr(inbs));
+    sub_rle(&qualrle, inbs);
     bs_skip(inbs, len);
     nblk = params->nblocks_h * params->nblocks_v;
     for (i = 0; i < nblk; i++) {
@@ -3924,7 +4198,7 @@ decode_stability_blocks(DSV_IMAGE *img, DSV_BS *inbs, DSV_BUF *buf, int isP, int
 
 /* B.2.3.2 Ringing Blocks & B.2.3.3 Maintain Blocks */
 static void
-decode_intra_meta(DSV_IMAGE *img, DSV_BS *inbs, DSV_BUF *buf, int *stats)
+decode_intra_meta(DSV_IMAGE *img, DSV_BS *inbs, int *stats)
 {
     DSV_PARAMS *params = &img->params;
     DSV_ZBRLE rle_r; /* ringing bits */
@@ -3934,13 +4208,13 @@ decode_intra_meta(DSV_IMAGE *img, DSV_BS *inbs, DSV_BUF *buf, int *stats)
     bs_align(inbs);
     len = bs_get_ueg(inbs);
     bs_align(inbs);
-    bs_init_rle(&rle_r, buf->data + bs_ptr(inbs));
+    sub_rle(&rle_r, inbs);
     bs_skip(inbs, len);
 
     bs_align(inbs);
     len = bs_get_ueg(inbs);
     bs_align(inbs);
-    bs_init_rle(&rle_m, buf->data + bs_ptr(inbs));
+    sub_rle(&rle_m, inbs);
     bs_skip(inbs, len);
 
     nblk = params->nblocks_h * params->nblocks_v;
@@ -4034,6 +4308,7 @@ d29_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
     *fn = ~(DSV_FNUM) 0;
 
     bs_init(&bs, buffer->data);
+    bs_set_end(&bs, buffer->len);
     pkt_type = decode_packet_hdr(&bs);
 
     if (pkt_type == -1) {
@@ -4127,12 +4402,12 @@ d29_dec(DSV_DECODER *d, DSV_BUF *buffer, DSV_FRAME **out, DSV_FNUM *fn)
     bs_align(&bs);
     /* read frame metadata (stability / skip, motion data / adaptive quant) */
     img->blockdata = (uint8_t *) d29_alloc(p->nblocks_h * p->nblocks_v);
-    decode_stability_blocks(img, &bs, buffer, has_ref, stats);
+    decode_stability_blocks(img, &bs, has_ref, stats);
     if (has_ref) {
         mvs = (DSV_MV *) d29_alloc(sizeof(DSV_MV) * p->nblocks_h * p->nblocks_v);
-        decode_motion(img, mvs, &bs, buffer, stats);
+        decode_motion(img, mvs, &bs, stats);
     } else {
-        decode_intra_meta(img, &bs, buffer, stats);
+        decode_intra_meta(img, &bs, stats);
     }
 
     /* B.2.3.5 Image Data */

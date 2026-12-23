@@ -72,7 +72,7 @@ typedef struct {
 typedef struct {
     uint8_t *start;
     unsigned pos;
-    unsigned end; /* length in bytes if known; whole codes are only accessed @ once within */
+    unsigned end; /* length in bytes, always set to read; whole codes are only accessed @ once within */
 } DSV_BS;
 
 extern void dsv_bs_init(DSV_BS *bs, uint8_t *buffer);
