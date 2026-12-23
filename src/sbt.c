@@ -643,10 +643,13 @@ fwd(DSV_SBC *src, DSV_SBC *dst_ll, DSV_SBC *dst, int width, int height, int lvl,
 static int
 is_monotonic(int da, int dc, int hqp)
 {
-    /* no short circuit; all unpredictable */
-    return (da != 0) & (dc != 0) & /* ensure gradient exists (not partially or totally flat) */
-           ((da ^ dc) >= 0) & /* ensure gradient is monotonous */
-           (abs(da) < hqp) & (abs(dc) < hqp); /* ensure start and end values in gradient are not wildly different (for better edge preservation) */
+    int lo = MIN(da, dc);
+    int hi = MAX(da, dc);
+
+    /* both rising or both falling; ensures gradient is monotonous and exists (not partially or totally flat)
+     * hqp ensures start & end values in gradient are not wildly different (better edge preservation)
+     * no short circuit; all unpredictable */
+    return ((lo > 0) & (hi < hqp)) | ((hi < 0) & (lo > -hqp));
 }
 
 /* n 2x2 blocks of a row; hqp 0 = no smoothing in that direction */
