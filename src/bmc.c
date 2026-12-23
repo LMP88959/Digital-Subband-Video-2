@@ -1041,9 +1041,8 @@ obmc_blend(int cur, int neigh, unsigned blend_reduce_fac, int shift)
 
     dif = neigh - cur;
     err = abs(dif) >> blend_reduce_fac;
-    dif *= MIN(err, (1 << shift));
-    /* division by (1 << shift); a real one is not vectorizable */
-    return cur + ((dif + ((dif >> 31) & ((1 << shift) - 1))) >> shift);
+    err = (abs(dif) * MIN(err, (1 << shift))) >> shift;
+    return dif < 0 ? cur - err : cur + err;
 }
 
 static void
