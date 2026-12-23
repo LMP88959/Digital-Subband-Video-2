@@ -745,8 +745,8 @@ qp_taps(int *k, int frac, int smooth)
 }
 
 static void
-luma_qp(uint8_t *dec, int ds,
-        uint8_t *ref, int rs,
+luma_qp_n(uint8_t *DSV_RESTRICT dec, int ds,
+        uint8_t *DSV_RESTRICT ref, int rs,
         int bw, int bh,
         int dx, int dy, int tmc)
 {
@@ -769,37 +769,20 @@ luma_qp(uint8_t *dec, int ds,
      * every frame which generally averages out to a better approximation over
      * longer subpel motion sequences.
      */
-    /* no vertical fraction: horizontal pass only */
-    if (!dy) {
-        qp_taps(k, dx, large_mv || !(dx & 1) || (tmc & 1));
-        k0 = k[0];
-        k1 = k[1];
-        k2 = k[2];
-        k3 = k[3];
-        ref += rs;
-        for (y = 0; y < bh; y++) {
-            for (x = 0; x < bw; x++) {
-                dec[x] = clamp_u8((k0 * ref[x + 0] + k1 * ref[x + 1] +
-                                   k2 * ref[x + 2] + k3 * ref[x + 3] + BF_MULADD) >> BF_SHIFT);
-            }
-            dec += ds;
-            ref += rs;
-        }
-        return;
-    }
+    /* no fraction in one direction: only other one needs a pass */
+    if (!dx || !dy) {
+        int step = dy ? rs : 1;
 
-    /* no horizontal fraction: vertical pass only */
-    if (!dx) {
-        qp_taps(k, dy, large_mv || !(dy & 1) || (tmc & 1));
+        ref += dy ? 1 : rs;
+        qp_taps(k, dx | dy, large_mv || !((dx | dy) & 1) || (tmc & 1));
         k0 = k[0];
         k1 = k[1];
         k2 = k[2];
         k3 = k[3];
-        ref++;
         for (y = 0; y < bh; y++) {
             for (x = 0; x < bw; x++) {
-                dec[x] = clamp_u8((k0 * ref[x + 0 * rs] + k1 * ref[x + 1 * rs] +
-                                   k2 * ref[x + 2 * rs] + k3 * ref[x + 3 * rs] + BF_MULADD) >> BF_SHIFT);
+                dec[x] = clamp_u8((k0 * ref[x + 0 * step] + k1 * ref[x + 1 * step] +
+                                   k2 * ref[x + 2 * step] + k3 * ref[x + 3 * step] + BF_MULADD) >> BF_SHIFT);
             }
             dec += ds;
             ref += rs;
@@ -839,9 +822,33 @@ luma_qp(uint8_t *dec, int ds,
     }
 }
 
+static void
+luma_qp(uint8_t *dec, int ds,
+        uint8_t *ref, int rs,
+        int bw, int bh,
+        int dx, int dy, int tmc)
+{
+    /* const widths to vectorize whole rows;
+     * blocks are 16/32 wide; 24/48 with overlap */
+    switch (bw) {
+        case 16:
+            luma_qp_n(dec, ds, ref, rs, 16, bh, dx, dy, tmc);
+            break;
+        case 24:
+            luma_qp_n(dec, ds, ref, rs, 24, bh, dx, dy, tmc);
+            break;
+        case 32:
+            luma_qp_n(dec, ds, ref, rs, 32, bh, dx, dy, tmc);
+            break;
+        default:
+            luma_qp_n(dec, ds, ref, rs, 48, bh, dx, dy, tmc);
+            break;
+    }
+}
+
 /* D.1 Chroma Sub-Pixel Filter */
 static void
-bilinear_sp(
+bilinear_sp_n(
         uint8_t *DSV_RESTRICT dec, int ds,
         uint8_t *DSV_RESTRICT ref, int rs,
         int w, int h, int dx, int dy, int sh, int sv, int tmc)
@@ -879,6 +886,32 @@ bilinear_sp(
         }
     } else {
         cpyblk(dec, ref, ds, rs, w, h);
+    }
+}
+
+static void
+bilinear_sp(
+        uint8_t *dec, int ds,
+        uint8_t *ref, int rs,
+        int w, int h, int dx, int dy, int sh, int sv, int tmc)
+{
+	/* const widths to vectorize whole rows */
+    switch (w) {
+        case 8:
+            bilinear_sp_n(dec, ds, ref, rs, 8, h, dx, dy, sh, sv, tmc);
+            break;
+        case 12:
+            bilinear_sp_n(dec, ds, ref, rs, 12, h, dx, dy, sh, sv, tmc);
+            break;
+        case 16:
+            bilinear_sp_n(dec, ds, ref, rs, 16, h, dx, dy, sh, sv, tmc);
+            break;
+        case 24:
+            bilinear_sp_n(dec, ds, ref, rs, 24, h, dx, dy, sh, sv, tmc);
+            break;
+        default:
+            bilinear_sp_n(dec, ds, ref, rs, w, h, dx, dy, sh, sv, tmc);
+            break;
     }
 }
 
@@ -1489,6 +1522,43 @@ predict(DSV_MV *vecs, DSV_PARAMS *p, int c, int q, DSV_FRAME *ref, DSV_PLANE *dp
     dsv_free(preds);
 }
 
+/* source = (pred + residual); always in-place, 'out' holds either of them */
+static unsigned
+reconstruct_block_n(uint8_t *DSV_RESTRICT out, int os, uint8_t *DSV_RESTRICT in, int is, int w, int h, int scale, int out_is_res)
+{
+    unsigned lerr = 0;
+    int x, y;
+
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            int pred = out_is_res ? in[x] : out[x];
+            int true_resid = scale * ((out_is_res ? out[x] : in[x]) - 128);
+
+            lerr += abs(true_resid);
+            out[x] = clamp_u8(pred + true_resid);
+        }
+        out += os;
+        in += is;
+    }
+    return lerr;
+}
+
+static unsigned
+reconstruct_block(uint8_t *out, int os, uint8_t *in, int is, int w, int h, int scale, int out_is_res)
+{
+	/* const widths to vectorize whole rows */
+    switch (w) {
+        case 8:
+            return reconstruct_block_n(out, os, in, is, 8, h, scale, out_is_res);
+        case 16:
+            return reconstruct_block_n(out, os, in, is, 16, h, scale, out_is_res);
+        case 32:
+            return reconstruct_block_n(out, os, in, is, 32, h, scale, out_is_res);
+        default:
+            return reconstruct_block_n(out, os, in, is, w, h, scale, out_is_res);
+    }
+}
+
 static void
 reconstruct(DSV_MV *vecs, DSV_PARAMS *p, int c, DSV_PLANE *resp, DSV_PLANE *predp, DSV_PLANE *outp)
 {
@@ -1529,34 +1599,15 @@ reconstruct(DSV_MV *vecs, DSV_PARAMS *p, int c, DSV_PLANE *resp, DSV_PLANE *pred
                 }
             } else {
                 /* D.4 Reconstruction */
-                if (!DSV_MV_IS_EPRM(mv) || (!DSV_MV_IS_INTRA(mv) && DSV_MV_IS_SKIP(mv))) {
-                    unsigned lerr = 0;
-                    for (n = 0; n < bh; n++) {
-                        for (m = 0; m < bw; m++) {
-                            int true_resid = res[m] - 128;
-                            lerr += abs(true_resid);
-                            /* source = (prediction + residual) */
-                            out[m] = clamp_u8(pred[m] + true_resid);
-                        }
-                        pred += predp->stride;
-                        res += resp->stride;
-                        out += outp->stride;
-                    }
-                    mv->err[c] = lerr >> areashift;
+                int scale = (!DSV_MV_IS_EPRM(mv) || (!DSV_MV_IS_INTRA(mv) && DSV_MV_IS_SKIP(mv))) ? 1 : 2;
+                unsigned lerr;
+
+                if (out == pred) {
+                    lerr = reconstruct_block(out, outp->stride, res, resp->stride, bw, bh, scale, 0);
                 } else {
-                    unsigned lerr = 0;
-                    for (n = 0; n < bh; n++) {
-                        for (m = 0; m < bw; m++) {
-                            int true_resid = 2 * (res[m] - 128);
-                            lerr += abs(true_resid);
-                            out[m] = clamp_u8(pred[m] + true_resid);
-                        }
-                        pred += predp->stride;
-                        res += resp->stride;
-                        out += outp->stride;
-                    }
-                    mv->err[c] = lerr >> areashift;
+                    lerr = reconstruct_block(out, outp->stride, pred, predp->stride, bw, bh, scale, 1);
                 }
+                mv->err[c] = lerr >> areashift;
             }
         }
     }

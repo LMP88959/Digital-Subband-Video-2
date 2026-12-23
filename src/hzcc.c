@@ -185,46 +185,44 @@ dsv_hfquant(DSV_FMETA *fm, int q, int s, int l)
                 break;                                                      \
         }
 
-/* quant functions return dividend; divisor always 2 * q.
- * quotient is zero if |dividend| < 2 * q; most coeffs need no division */
+/* quant functions take magnitude and return dividend; divisor always 2 * q.
+ * quotient is zero if dividend < 2 * q; most coeffs need no division, no sign */
 static int
 quantLUMA_L(int v, int q)
 {
-    return v < 0 ? v - q : v + q;
+    return v + q;
 }
 
 static int
 quantLUMA_INTRA(int v, int q)
 {
-    int t = q * 3 / 8;
-
-    return v < 0 ? v - t : v + t;
+    return v + (q * 3 / 8);
 }
 
 static int
 quantCHROMA(int v, int q)
 {
-    int t = q * 3 / 4;
-
-    return v < 0 ? v - t : v + t;
+    return v + (q * 3 / 4);
 }
 
 static int
 quantSUB(int v, int q, int sub, int subfac)
 {
-    int t = (q * subfac >> 8) - sub;
-
-    return v < 0 ? v - t : v + t;
+    return (v - sub) + (q * subfac >> 8);
 }
 
 static int
 quantSUB_P(int v, int q, int sub, int subfac)
 {
-    /* sign is almost random; PGO makes it a branch */
-    int t = sub + (q * subfac >> 8);
-    int s = v >> 31;
+    return v - (sub + (q * subfac >> 8));
+}
 
-    return v - ((t ^ s) - s);
+static int
+copy_sign(int v, int from)
+{
+    int s = -(from < 0);
+
+    return (v ^ s) - s;
 }
 
 #define quantDZ(v, q) (v)
@@ -312,9 +310,9 @@ hzcc_enc(DSV_BS *bs, DSV_SBC *src, int w, int h, int q, DSV_FMETA *fm)
         /* C.2.3 LL Subband */
         for (y = 0; y < sh; y++) {
             for (x = 0; x < sw; x++) {
-                v = quantSL(srcp[x], qp);
-                if (abs(v) >= 2 * qp) {
-                    v /= 2 * qp;
+                v = quantSL(abs(srcp[x]), qp);
+                if (v >= 2 * qp) {
+                    v = copy_sign(v / (2 * qp), srcp[x]);
                     srcp[x] = dequant(v, qp, isP);
                     dsv_bs_put_ueg(bs, run);
                     dsv_bs_put_neg(bs, v);
@@ -371,33 +369,33 @@ hzcc_enc(DSV_BS *bs, DSV_SBC *src, int w, int h, int q, DSV_FMETA *fm)
                         if (isP) {
                             if (psyP && !fm->cur_plane) {
                                 if (flags & DSV_IS_SIMCMPLX) {
-                                    v = quantSUB_P(srcp[x], tmq, tmq / 4, varr);
+                                    v = quantSUB_P(abs(srcp[x]), tmq, tmq / 4, varr);
                                 } else {
-                                    v = quantSUB_P(srcp[x], tmq, -tmq / 4, varr);
+                                    v = quantSUB_P(abs(srcp[x]), tmq, -tmq / 4, varr);
                                 }
                             } else {
-                                v = quantDZ(srcp[x], tmq);
+                                v = quantDZ(abs(srcp[x]), tmq);
                             }
                         } else {
                             TMQ4POS_I(tmq, flags, l);
                             /* psychovisual: visual masking */
                             if (fm->cur_plane) {
-                                v = quantCHROMA(srcp[x], tmq);
+                                v = quantCHROMA(abs(srcp[x]), tmq);
                             } else if (psyI) {
                                 if (flags & DSV_IS_RINGING) {
-                                    v = quantSUB(srcp[x], tmq, -tmq / 4, varr);
+                                    v = quantSUB(abs(srcp[x]), tmq, -tmq / 4, varr);
                                 } else {
                                     int edge = DSV_SIGNOF(parc) == DSV_SIGNOF(srcp[x]);
-                                    v = quantSUB(srcp[x], tmq,
+                                    v = quantSUB(abs(srcp[x]), tmq,
                                             (edge || parc) ? (-tmq / 4) : (-tmq / 8),
                                                     (edge && varr >= 160) ? 0 : varr);
                                 }
                             } else {
-                                v = quantLUMA_INTRA(srcp[x], tmq);
+                                v = quantLUMA_INTRA(abs(srcp[x]), tmq);
                             }
                         }
-                        if (abs(v) >= 2 * tmq) {
-                            v /= 2 * tmq;
+                        if (v >= 2 * tmq) {
+                            v = copy_sign(v / (2 * tmq), srcp[x]);
                             srcp[x] = dequant(v, tmq, isP);
                             dsv_bs_put_ueg(bs, run);
                             PUTV(bs, v);
