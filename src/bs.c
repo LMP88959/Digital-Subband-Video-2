@@ -23,6 +23,7 @@ dsv_bs_init(DSV_BS *bs, uint8_t *buffer)
 {
     bs->start = buffer;
     bs->pos = 0;
+    bs->end = 0;
 }
 
 extern void
@@ -75,78 +76,20 @@ local_get_bit(DSV_BS *bs)
     return out & 1;
 }
 
-/* position of the highest set bit, v must not be zero */
+/* number of zero bits above the highest set bit, v must not be zero */
 static int
-local_top_bit(uint64_t v)
+local_lead_zeros(uint32_t v)
 {
-#ifdef __GNUC__
-    return 63 - __builtin_clzll(v);
-#else
-    int n = 0;
+    int n = 31;
 
     while (v >>= 1) {
-        n++;
+        n--;
     }
     return n;
-#endif
 }
-
-#define BS_CAN_PEEK(bs) (dsv_bs_ptr(bs) + 8 <= (bs)->end)
-#define BS_PEEK_BITS 57 /* always valid; no matter bit position */
-
-/* big endian; explicit; compilers do not reliably merge single bytes */
-#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-static uint64_t
-local_load(uint8_t *p)
-{
-    uint64_t v;
-
-    memcpy(&v, p, sizeof(v));
-    return __builtin_bswap64(v);
-}
-
-static void
-local_store(uint8_t *p, uint64_t v)
-{
-    v = __builtin_bswap64(v);
-    memcpy(p, &v, sizeof(v));
-}
-#else
-static uint64_t
-local_load(uint8_t *p)
-{
-    uint64_t v = 0;
-    int i;
-
-    for (i = 0; i < 8; i++) {
-        v = v << 8 | p[i];
-    }
-    return v;
-}
-
-static void
-local_store(uint8_t *p, uint64_t v)
-{
-    int i;
-
-    for (i = 7; i >= 0; i--) {
-        p[i] = v;
-        v >>= 8;
-    }
-}
-#endif
-
-/* next bits; 1st one is highest */
-static uint64_t
-local_peek(DSV_BS *bs)
-{
-    return local_load(bs->start + dsv_bs_ptr(bs)) << (bs->pos & 7);
-}
-
-#define REP32(x) ((uint64_t) (x) << 32 | (x))
 
 /* gather every 2nd bit, others must be zero */
-static unsigned
+static uint32_t
 local_squash(uint32_t v)
 {
     v = (v | v >> 1) & 0x33333333u;
@@ -155,29 +98,43 @@ local_squash(uint32_t v)
     return (v | v >> 8) & 0x0000ffffu;
 }
 
-/* gather in reverse; a zero above every bit */
-static uint64_t
-local_spread(uint64_t v)
+/* put a zero above every bit */
+static uint32_t
+local_spread(uint32_t v)
 {
-    v = (v | v << 16) & REP32(0x0000ffffu);
-    v = (v | v << 8) & REP32(0x00ff00ffu);
-    v = (v | v << 4) & REP32(0x0f0f0f0fu);
-    v = (v | v << 2) & REP32(0x33333333u);
-    return (v | v << 1) & REP32(0x55555555u);
+    v = (v | v << 8) & 0x00ff00ffu;
+    v = (v | v << 4) & 0x0f0f0f0fu;
+    v = (v | v << 2) & 0x33333333u;
+    return (v | v << 1) & 0x55555555u;
 }
 
-/* write up to BS_PEEK_BITS bits; everything after current pos must be clear */
-static void
-local_append(DSV_BS *bs, uint64_t v, int n)
+#define BS_CODE_BITS 25 /* always fit in 32 bits, whatever the bit position */
+#define BS_CAN_PEEK(bs) (dsv_bs_ptr(bs) + 4 <= (bs)->end)
+
+/* next bits, first one is the highest */
+static uint32_t
+local_peek(DSV_BS *bs)
 {
     uint8_t *p = bs->start + dsv_bs_ptr(bs);
 
-    v <<= 64 - (bs->pos & 7) - n;
+    return ((uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3]) << (bs->pos & 7);
+}
+
+/* write up to BS_CODE_BITS bits, everything after current pos must be clear */
+static void
+local_append(DSV_BS *bs, uint32_t v, int n)
+{
+    uint8_t *p = bs->start + dsv_bs_ptr(bs);
+
+    v <<= 32 - (bs->pos & 7) - n;
     if (BS_CAN_PEEK(bs)) {
-        local_store(p, v | (uint64_t) p[0] << 56);
+        p[0] |= v >> 24;
+        p[1] = v >> 16;
+        p[2] = v >> 8;
+        p[3] = v;
     } else {
         for (; v; v <<= 8) {
-            *p++ |= v >> 56;
+            *p++ |= v >> 24;
         }
     }
     bs->pos += n;
@@ -243,8 +200,8 @@ dsv_bs_put_ueg(DSV_BS *bs, unsigned v)
     unsigned x;
 
     v++;
-    if (v && v < (1u << 28)) {
-        n_bits = local_top_bit(v);
+    if (v - 1 < (1u << (BS_CODE_BITS / 2)) - 1) {
+        n_bits = 31 - local_lead_zeros(v);
         local_append(bs, local_spread(v ^ (1u << n_bits)) << 1 | 1, 2 * n_bits + 1);
         return;
     }
@@ -266,14 +223,17 @@ dsv_bs_get_ueg(DSV_BS *bs)
     unsigned v = 1;
 
     if (BS_CAN_PEEK(bs)) {
-        uint64_t w = local_peek(bs);
-        uint32_t stop = (w >> 32) & 0xaaaaaaaau;
+        uint32_t w = local_peek(bs);
 
-        if (stop) {
-            int n = 31 - local_top_bit(stop); /* bits before the stop bit */
+        if (w >> 31) {
+            bs->pos++;
+            return 0;
+        }
+        if (w & 0xaaaaaaaau) {
+            int n = local_lead_zeros(w & 0xaaaaaaaau); /* bits before the stop bit */
 
             bs->pos += n + 1;
-            return ((1u << (n >> 1)) | local_squash((uint32_t) (w >> 33) >> (31 - n))) - 1;
+            return ((1u << (n >> 1)) | local_squash((w >> 1) >> (31 - n))) - 1;
         }
     }
     while (!local_get_bit(bs)) {
@@ -357,7 +317,7 @@ dsv_bs_get_neg(DSV_BS *bs)
 static unsigned
 local_update_rice_k(unsigned avg)
 {
-    return local_top_bit((avg >> 3) | 1);
+    return 31 - local_lead_zeros((avg >> 3) | 1);
 }
 
 static unsigned
@@ -375,7 +335,12 @@ dsv_bs_put_rice(DSV_BS *bs, unsigned v, unsigned *rk, unsigned *avg)
     k = (*rk);
     q = v >> k;
     bs->pos += q; /* equivalent to putting 'q' zeroes, assuming buffer was clear */
-    local_append(bs, (uint64_t) 1 << k | (v & ((1u << k) - 1)), k + 1);
+    if (k < BS_CODE_BITS) {
+        local_append(bs, (uint32_t) 1 << k | (v & ((1u << k) - 1)), k + 1);
+    } else {
+        local_put_one(bs);
+        local_put_bits(bs, k, v);
+    }
 
     *avg = local_update_rice_state(*avg, v);
     *rk = local_update_rice_k(*avg);
@@ -386,15 +351,15 @@ extern unsigned
 dsv_bs_get_rice(DSV_BS *bs, unsigned *rk, unsigned *avg)
 {
     int k = (*rk);
-    unsigned q = 0, v;
-    uint64_t w = BS_CAN_PEEK(bs) ? local_peek(bs) : 0;
+    unsigned q = BS_CODE_BITS, v;
+    uint32_t w = 0;
 
-    if (w) {
-        q = 63 - local_top_bit(w);
+    if (BS_CAN_PEEK(bs)) {
+        w = local_peek(bs);
+        q = local_lead_zeros(w);
     }
-    if (w && q + 1 + k <= BS_PEEK_BITS) {
-        w <<= q + 1;
-        v = (q << k) | (unsigned) ((w >> 1) >> (63 - k));
+    if (q + k < BS_CODE_BITS) {
+        v = (q << k) | (((w << q) << 1) >> 1) >> (31 - k);
         bs->pos += q + 1 + k;
     } else {
         q = 0;
