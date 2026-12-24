@@ -542,10 +542,32 @@ inv_L2a_2d(DSV_SBC *tmp, DSV_SBC *in, int sW, int sH, int lvl, DSV_FMETA *fm)
 }
 
 static void
+fwd_row(DSV_SBC *spA, DSV_SBC *spB,
+        DSV_SBC *DSV_RESTRICT ll, DSV_SBC *DSV_RESTRICT lh,
+        DSV_SBC *DSV_RESTRICT hl, DSV_SBC *DSV_RESTRICT hh, int n, int ovf_safety)
+{
+    int x;
+
+    for (x = 0; x < n; x++) {
+        int s0, s1, d0, d1;
+
+        s0 = spA[2 * x] + spA[2 * x + 1];
+        s1 = spB[2 * x] + spB[2 * x + 1];
+        d0 = spA[2 * x] - spA[2 * x + 1];
+        d1 = spB[2 * x] - spB[2 * x + 1];
+
+        ll[x] = DSV_SAR(s0 + s1, ovf_safety); /* LL */
+        lh[x] = d0 + d1;                      /* LH */
+        hl[x] = s0 - s1;                      /* HL */
+        hh[x] = d0 - d1;                      /* HH */
+    }
+}
+
+static void
 fwd(DSV_SBC *src, DSV_SBC *dst_ll, DSV_SBC *dst, int width, int height, int lvl, int ovf_safety)
 {
     int x, y, woff, hoff, ws, hs, oddw, oddh;
-    int x0, x1, x2, x3;
+    int x0, x1, x2;
     int n2x2_w, n2x2_h;
     DSV_SBC *ll, *lh, *hl, *hh;
     DSV_SBC *dpLL, *dpLH, *dpHL, *dpHH;
@@ -574,32 +596,17 @@ fwd(DSV_SBC *src, DSV_SBC *dst_ll, DSV_SBC *dst, int width, int height, int lvl,
 
         spA = src + y * width;
         spB = spA + width;
-        for (x = 0; x < n2x2_w; x += 2) {
-            int s0, s1, d0, d1;
-
-            x0 = spA[0];
-            x1 = spA[1];
-            x2 = spB[0];
-            x3 = spB[1];
-
-            s0 = x0 + x1;
-            s1 = x2 + x3;
-            d0 = x0 - x1;
-            d1 = x2 - x3;
-
-            ll[0] = DSV_SAR(s0 + s1, ovf_safety); /* LL */
-            lh[0] = d0 + d1;                      /* LH */
-            hl[0] = s0 - s1;                      /* HL */
-            hh[0] = d0 - d1;                      /* HH */
-
-            ll++;
-            lh++;
-            hl++;
-            hh++;
-
-            spA += 2;
-            spB += 2;
+        /* inter frames pass src as dst_ll, so LL would overlap the input row, which
+         * fwd_row does not allow (DSV_RESTRICT). write LL to its unused area in dst
+         * first, then copy it to dst_ll */
+        fwd_row(spA, spB, dst + (y >> 1) * width, lh, hl, hh, n2x2_w >> 1, ovf_safety);
+        if (dst_ll != dst) {
+            memcpy(ll, dst + (y >> 1) * width, (n2x2_w >> 1) * sizeof(*ll));
         }
+        ll += n2x2_w >> 1;
+        hl += n2x2_w >> 1;
+        spA += n2x2_w;
+        spB += n2x2_w;
         if (oddw) {
             x0 = spA[0];
             x2 = spB[0];
@@ -636,9 +643,55 @@ fwd(DSV_SBC *src, DSV_SBC *dst_ll, DSV_SBC *dst, int width, int height, int lvl,
 static int
 is_monotonic(int da, int dc, int hqp)
 {
-    return da != 0 && dc != 0 && /* ensure gradient exists (not partially or totally flat) */
-           (DSV_SIGNOF(da) == DSV_SIGNOF(dc)) && /* ensure gradient is monotonous */
-           abs(da) < hqp && abs(dc) < hqp; /* ensure start and end values in gradient are not wildly different (for better edge preservation) */
+    int lo = MIN(da, dc);
+    int hi = MAX(da, dc);
+
+    /* both rising or both falling; ensures gradient is monotonous and exists (not partially or totally flat)
+     * hqp ensures start & end values in gradient are not wildly different (better edge preservation)
+     * no short circuit; all unpredictable */
+    return ((lo > 0) & (hi < hqp)) | ((hi < 0) & (lo > -hqp));
+}
+
+/* n 2x2 blocks of a row; hqp 0 = no smoothing in that direction */
+static void
+inv_row(DSV_SBC *DSV_RESTRICT dpA, DSV_SBC *DSV_RESTRICT dpB, DSV_SBC *ll, DSV_SBC *lh, DSV_SBC *hl, DSV_SBC *hh,
+        int n, int width, int hqpLH, int hqpHL, int ovf_safety)
+{
+    int x;
+
+    for (x = 0; x < n; x++) {
+        int nudge, lp, ln;
+        int s0, s1, d0, d1;
+        int LL = ll[x] * (1 << ovf_safety);
+        int LH = lh[x];
+        int HL = hl[x];
+        int HH = hh[x];
+
+        if (hqpLH) {
+            lp = ll[x - 1] * (1 << ovf_safety); /* prev */
+            ln = ll[x + 1] * (1 << ovf_safety); /* next */
+            nudge = ((lp - ln) / 8) - LH;
+            /* nudge LH to smooth it */
+            LH += CLAMP(nudge, -hqpLH, hqpLH) & -is_monotonic(LL - lp, ln - LL, 8 * hqpLH);
+        }
+        if (hqpHL) { /* do the same as above but in the Y direction */
+            lp = ll[x - width] * (1 << ovf_safety);
+            ln = ll[x + width] * (1 << ovf_safety);
+            nudge = ((lp - ln) / 8) - HL;
+            /* nudge HL to smooth it */
+            HL += CLAMP(nudge, -hqpHL, hqpHL) & -is_monotonic(LL - lp, ln - LL, 8 * hqpHL);
+        }
+
+        s0 = LL + HL;
+        s1 = LL - HL;
+        d0 = LH + HH;
+        d1 = LH - HH;
+
+        dpA[2 * x + 0] = (s0 + d0) / 4;
+        dpA[2 * x + 1] = (s0 - d0) / 4;
+        dpB[2 * x + 0] = (s1 + d1) / 4;
+        dpB[2 * x + 1] = (s1 - d1) / 4;
+    }
 }
 
 /* C.3.1.2 Haar Filtered Inverse Transform */
@@ -646,14 +699,11 @@ static void
 inv(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl, int hqpLH, int hqpHL, int ovf_safety)
 {
     int x, y, woff, hoff, ws, hs, oddw, oddh;
-    int LL, LH, HL, HH;
-    int mhqpLH, mhqpHL;
+    int LL, LH, HL;
     int n2x2_w, n2x2_h;
     DSV_SBC *ll, *lh, *hl, *hh;
     DSV_SBC *spLL, *spLH, *spHL, *spHH;
 
-    mhqpLH = 8 * hqpLH;
-    mhqpHL = 8 * hqpHL;
     woff = DSV_ROUND_SHIFT(width, lvl);
     hoff = DSV_ROUND_SHIFT(height, lvl);
 
@@ -679,50 +729,14 @@ inv(DSV_SBC *src, DSV_SBC *dst, int width, int height, int lvl, int hqpLH, int h
 
         dpA = dst + y * width;
         dpB = dpA + width;
-        for (x = 0; x < n2x2_w; x += 2) {
-            int nudge, lp, ln;
-            int s0, s1, d0, d1;
-            int inX = hqpLH && (x > 0 && x < (n2x2_w - 1));
-
-            LL = ll[0] * (1 << ovf_safety);
-            LH = lh[0];
-            HL = hl[0];
-            HH = hh[0];
-
-            if (inX) {
-                lp = ll[-1] * (1 << ovf_safety); /* prev */
-                ln = ll[ 1] * (1 << ovf_safety); /* next */
-                if (is_monotonic(LL - lp, ln - LL, mhqpLH)) {
-                    nudge = ((lp - ln) / 8) - LH;
-                    LH += CLAMP(nudge, -hqpLH, hqpLH); /* nudge LH to smooth it */
-                }
-            }
-            if (inY) { /* do the same as above but in the Y direction */
-                lp = ll[-width] * (1 << ovf_safety);
-                ln = ll[ width] * (1 << ovf_safety);
-                if (is_monotonic(LL - lp, ln - LL, mhqpHL)) {
-                    nudge = ((lp - ln) / 8) - HL;
-                    HL += CLAMP(nudge, -hqpHL, hqpHL); /* nudge HL to smooth it */
-                }
-            }
-
-            s0 = LL + HL;
-            s1 = LL - HL;
-            d0 = LH + HH;
-            d1 = LH - HH;
-
-            dpA[0] = (s0 + d0) / 4;
-            dpA[1] = (s0 - d0) / 4;
-            dpB[0] = (s1 + d1) / 4;
-            dpB[1] = (s1 - d1) / 4;
-
-            ll++;
-            lh++;
-            hl++;
-            hh++;
-
-            dpA += 2;
-            dpB += 2;
+        /* 1st column has no prev one; apart, so rest has no condition */
+        if (n2x2_w > 0) {
+            inv_row(dpA, dpB, ll, lh, hl, hh, 1, width, 0, inY ? hqpHL : 0, ovf_safety);
+            inv_row(dpA + 2, dpB + 2, ll + 1, lh + 1, hl + 1, hh + 1, n2x2_w / 2 - 1, width, hqpLH, inY ? hqpHL : 0, ovf_safety);
+            ll += n2x2_w / 2;
+            hl += n2x2_w / 2;
+            dpA += n2x2_w;
+            dpB += n2x2_w;
         }
         if (oddw) {
             LL = ll[0] * (1 << ovf_safety);

@@ -27,6 +27,18 @@ extern "C" {
 
 #include "dsv.h"
 
+/* buffer is not accessed through any other pointer of the function */
+#ifndef DSV_RESTRICT
+#  if !defined(__cplusplus) && defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 199901L)
+#    define DSV_RESTRICT restrict
+#  elif defined(__GNUC__) || (defined(_MSC_VER) && (_MSC_VER >= 1400)) || \
+        defined(__INTEL_COMPILER) || defined(__TI_COMPILER_VERSION__)
+#    define DSV_RESTRICT __restrict
+#  else
+#    define DSV_RESTRICT
+#  endif
+#endif
+
 /* subsections of the encoded data */
 #define DSV_SUB_MODE 0 /* block modes */
 #define DSV_SUB_MV_X 1 /* motion vector x coordinates */
@@ -60,6 +72,7 @@ typedef struct {
 typedef struct {
     uint8_t *start;
     unsigned pos;
+    unsigned end; /* length in bytes, always set to read; whole codes are only accessed @ once within */
 } DSV_BS;
 
 extern void dsv_bs_init(DSV_BS *bs, uint8_t *buffer);
@@ -69,6 +82,7 @@ extern void dsv_bs_align(DSV_BS *bs);
 /* macros for really simple operations */
 #define dsv_bs_aligned(bs) (((bs)->pos & 7) == 0)
 #define dsv_bs_ptr(bs) ((bs)->pos / 8)
+#define dsv_bs_set_end(bs, len) ((bs)->end = (len))
 #define dsv_bs_set(bs, ptr) ((bs)->pos = (ptr) * 8)
 #define dsv_bs_skip(bs, n_bytes) ((bs)->pos += (n_bytes) * 8)
 

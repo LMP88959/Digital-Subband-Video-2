@@ -23,6 +23,7 @@ dsv_bs_init(DSV_BS *bs, uint8_t *buffer)
 {
     bs->start = buffer;
     bs->pos = 0;
+    bs->end = 0;
 }
 
 extern void
@@ -64,15 +65,86 @@ local_put_one(DSV_BS *bs)
     bs->pos++;
 }
 
+/* byte at current pos; all ones after the end, so every code stops there */
+static unsigned
+local_get_byte(DSV_BS *bs)
+{
+    return dsv_bs_ptr(bs) < bs->end ? bs->start[dsv_bs_ptr(bs)] : 0xff;
+}
+
 static unsigned
 local_get_bit(DSV_BS *bs)
 {
     unsigned out;
 
-    out = bs->start[dsv_bs_ptr(bs)] >> (7 - (bs->pos & 7));
+    out = local_get_byte(bs) >> (7 - (bs->pos & 7));
     bs->pos++;
 
     return out & 1;
+}
+
+/* number of zero bits above the highest set bit, v must not be zero */
+static int
+local_lead_zeros(uint32_t v)
+{
+    int n = 31;
+
+    while (v >>= 1) {
+        n--;
+    }
+    return n;
+}
+
+/* gather every 2nd bit, others must be zero */
+static uint32_t
+local_squash(uint32_t v)
+{
+    v = (v | v >> 1) & 0x33333333u;
+    v = (v | v >> 2) & 0x0f0f0f0fu;
+    v = (v | v >> 4) & 0x00ff00ffu;
+    return (v | v >> 8) & 0x0000ffffu;
+}
+
+/* put a zero above every bit */
+static uint32_t
+local_spread(uint32_t v)
+{
+    v = (v | v << 8) & 0x00ff00ffu;
+    v = (v | v << 4) & 0x0f0f0f0fu;
+    v = (v | v << 2) & 0x33333333u;
+    return (v | v << 1) & 0x55555555u;
+}
+
+#define BS_CODE_BITS 25 /* always fit in 32 bits, whatever the bit position */
+#define BS_CAN_PEEK(bs) (dsv_bs_ptr(bs) + 4 <= (bs)->end)
+
+/* next bits, first one is the highest */
+static uint32_t
+local_peek(DSV_BS *bs)
+{
+    uint8_t *p = bs->start + dsv_bs_ptr(bs);
+
+    return ((uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3]) << (bs->pos & 7);
+}
+
+/* write up to BS_CODE_BITS bits, everything after current pos must be clear */
+static void
+local_append(DSV_BS *bs, uint32_t v, int n)
+{
+    uint8_t *p = bs->start + dsv_bs_ptr(bs);
+
+    v <<= 32 - (bs->pos & 7) - n;
+    if (BS_CAN_PEEK(bs)) {
+        p[0] |= v >> 24;
+        p[1] = v >> 16;
+        p[2] = v >> 8;
+        p[3] = v;
+    } else {
+        for (; v; v <<= 8) {
+            *p++ |= v >> 24;
+        }
+    }
+    bs->pos += n;
 }
 
 static void
@@ -120,7 +192,7 @@ dsv_bs_get_bits(DSV_BS *bs, unsigned n)
         rem = MIN(n, rem);
         bit = (8 - (bs->pos & 7)) - rem;
         out <<= rem;
-        out |= (bs->start[dsv_bs_ptr(bs)] & (((1 << rem) - 1) << bit)) >> bit;
+        out |= (local_get_byte(bs) & (((1 << rem) - 1) << bit)) >> bit;
         n -= rem;
         bs->pos += rem;
     }
@@ -135,6 +207,11 @@ dsv_bs_put_ueg(DSV_BS *bs, unsigned v)
     unsigned x;
 
     v++;
+    if (v - 1 < (1u << (BS_CODE_BITS / 2)) - 1) {
+        n_bits = 31 - local_lead_zeros(v);
+        local_append(bs, local_spread(v ^ (1u << n_bits)) << 1 | 1, 2 * n_bits + 1);
+        return;
+    }
     x = v;
     for (n_bits = -1; x; n_bits++) {
         x >>= 1;
@@ -152,6 +229,20 @@ dsv_bs_get_ueg(DSV_BS *bs)
 {
     unsigned v = 1;
 
+    if (BS_CAN_PEEK(bs)) {
+        uint32_t w = local_peek(bs);
+
+        if (w >> 31) {
+            bs->pos++;
+            return 0;
+        }
+        if (w & 0xaaaaaaaau) {
+            int n = local_lead_zeros(w & 0xaaaaaaaau); /* bits before the stop bit */
+
+            bs->pos += n + 1;
+            return ((1u << (n >> 1)) | local_squash((w >> 1) >> (31 - n))) - 1;
+        }
+    }
     while (!local_get_bit(bs)) {
         v = (v << 1) | local_get_bit(bs);
     }
@@ -223,24 +314,17 @@ dsv_bs_put_neg(DSV_BS *bs, int v)
 extern int
 dsv_bs_get_neg(DSV_BS *bs)
 {
-    int v;
+    int v, s;
 
     v = dsv_bs_get_ueg(bs) + 1;
-    if (v && local_get_bit(bs)) {
-        return -v;
-    }
-    return v;
+    s = -(int) local_get_bit(bs);
+    return (v ^ s) - s;
 }
 
 static unsigned
 local_update_rice_k(unsigned avg)
 {
-    unsigned k = 0;
-    avg >>= 3;
-    while (avg >>= 1) {
-        k++;
-    }
-    return k;
+    return 31 - local_lead_zeros((avg >> 3) | 1);
 }
 
 static unsigned
@@ -258,8 +342,12 @@ dsv_bs_put_rice(DSV_BS *bs, unsigned v, unsigned *rk, unsigned *avg)
     k = (*rk);
     q = v >> k;
     bs->pos += q; /* equivalent to putting 'q' zeroes, assuming buffer was clear */
-    local_put_one(bs);
-    local_put_bits(bs, k, v);
+    if (k < BS_CODE_BITS) {
+        local_append(bs, (uint32_t) 1 << k | (v & ((1u << k) - 1)), k + 1);
+    } else {
+        local_put_one(bs);
+        local_put_bits(bs, k, v);
+    }
 
     *avg = local_update_rice_state(*avg, v);
     *rk = local_update_rice_k(*avg);
@@ -270,11 +358,23 @@ extern unsigned
 dsv_bs_get_rice(DSV_BS *bs, unsigned *rk, unsigned *avg)
 {
     int k = (*rk);
-    unsigned q = 0, v;
-    while (!local_get_bit(bs)) {
-        q++;
+    unsigned q = BS_CODE_BITS, v;
+    uint32_t w = 0;
+
+    if (BS_CAN_PEEK(bs)) {
+        w = local_peek(bs);
+        q = local_lead_zeros(w);
     }
-    v = (q << k) | dsv_bs_get_bits(bs, k);
+    if (q + k < BS_CODE_BITS) {
+        v = (q << k) | (((w << q) << 1) >> 1) >> (31 - k);
+        bs->pos += q + 1 + k;
+    } else {
+        q = 0;
+        while (!local_get_bit(bs)) {
+            q++;
+        }
+        v = (q << k) | dsv_bs_get_bits(bs, k);
+    }
 
     *avg = local_update_rice_state(*avg, v);
     *rk = local_update_rice_k(*avg);

@@ -199,7 +199,7 @@ dsv_y4m_read_hdr(FILE *in, int *w, int *h, int *subsamp, int *framerate, int *as
     char line[256];
     int interlace = 0;
     int c = 0, res;
-    ssize_t tellpoint;
+    long tellpoint;
     *full_hdrsz = 0;
     if (fread(line, 1, sizeof(Y4M_HDR) - 1, in) != (sizeof(Y4M_HDR) - 1)) {
         DSV_ERROR(("Bad Y4M header"));
