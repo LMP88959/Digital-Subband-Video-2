@@ -18,10 +18,10 @@
 
 #define IS_P    (fm->isP)
 #define IS_LUMA (fm->cur_plane == 0)
-
+#define ALL_FEASIBLE_LEVELS (l >= 1 && l <= (lvls - 2) && (sw > 1 && sh > 1))
 #define LLI_CONDITION  (IS_LUMA  && !IS_P && (l == 3 || l == 4))
 #define L2A_CONDITION  (IS_LUMA  && !IS_P && (l == 2))
-#define CC_CONDITION   (!IS_LUMA && !IS_P && (l >= 1 && l <= (lvls - 2)))
+#define CC_CONDITION   (!IS_LUMA && !IS_P && ALL_FEASIBLE_LEVELS)
 #define L1_CONDITION   (IS_LUMA  && !IS_P && (l == 1))
 
 /* overflow safety */
@@ -870,7 +870,7 @@ dsv_fwd_sbt(DSV_PLANE *src, DSV_COEFS *dst, int q, DSV_FMETA *fm)
 
         ovf_safety = OVF_SAFETY_CONDITION;
         if (fm->params->lossless) {
-            if (l >= 1 && l <= (lvls - 2)) {
+            if (ALL_FEASIBLE_LEVELS) {
                 FWD_FILTER_LVL(dst->data, temp_buf_line, temp_buf_pad, sw, sh, w, 1, 1);
             } else {
                 fwd(dst->data, temp_buf_pad, temp_buf_pad, w, h, l, ovf_safety);
@@ -920,7 +920,7 @@ dsv_inv_sbt(DSV_PLANE *dst, DSV_COEFS *src, int q, DSV_FMETA *fm)
         ovf_safety = OVF_SAFETY_CONDITION;
 
         if (fm->params->lossless) {
-            if (l >= 1 && l <= (lvls - 2)) {
+            if (ALL_FEASIBLE_LEVELS) {
                 INV_FILTER_LVL(src->data, temp_buf_line, temp_buf_pad, sw, sh, w, 1, 1, 0);
             } else {
                 inv(src->data, temp_buf_pad, w, h, l, 0, 0, ovf_safety);
